@@ -3010,6 +3010,8 @@ const handleConfirmarAgendamentoFinal = async () => {
 
     const osExistente = servicosAgendados.find((item) => {
       if (item.id === servicoEmEdicaoId) return false
+      // OS canceladas nao contam como duplicidade: permite refazer a OS.
+      if (item.status === "cancelado" || item.osStatus === "cancelada") return false
       if (item.osFingerprint && item.osFingerprint === osFingerprint) return true
 
       if (!item.osFingerprint) {
