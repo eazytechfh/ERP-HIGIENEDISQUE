@@ -1,8 +1,9 @@
 "use client"
 
+import { hasPermission } from "@/lib/access-control"
 import { safeAuditLogSupabase } from "@/lib/supabase/audit-log-repo"
 import { getSupabaseBrowserClient } from "@/lib/supabase/client"
-import { assertPermissionSupabase } from "@/lib/supabase/profiles-repo"
+import { assertPermissionSupabase, getCurrentUserAccessProfileSupabase } from "@/lib/supabase/profiles-repo"
 
 export type ServicoSupabaseItem = {
   id: string
@@ -337,9 +338,194 @@ export async function uploadOSAssinadaServicoSupabase(input: {
   }
 }
 
+export const OS_ASSINADA_ALLOWED_MIME_TYPES = [
+  "application/pdf",
+  "image/jpeg",
+  "image/png",
+] as const
+
+export function getNextOsStatusAfterRemovingSignedAttachment(
+  statusAtual?: ServicoSupabaseItem["status"],
+): string {
+  if (statusAtual === "executado") return "entregue_tecnico"
+  if (statusAtual === "cancelado") return "cancelada"
+  return "gerada"
+}
+
 export async function getOSAssinadaArquivoUrl(storageBucket: string, storagePath: string): Promise<string> {
   const supabase = getSupabaseBrowserClient()
   const { data, error } = await supabase.storage.from(storageBucket).createSignedUrl(storagePath, 60)
   if (error) throw new Error((error as any).message || (error as any).code || JSON.stringify(error))
   return data.signedUrl
+}
+
+export async function removeOSAssinadaServicoSupabase(input: {
+  servicoId: string
+  osNumber?: string
+  clienteId?: string
+  statusAtual?: ServicoSupabaseItem["status"]
+  arquivoNome?: string
+  storageBucket?: string
+  storagePath?: string
+}): Promise<ServicoSupabaseItem> {
+  const profile = await getCurrentUserAccessProfileSupabase()
+  if (!profile?.ativo) {
+    throw new Error("Seu acesso ao sistema esta desativado.")
+  }
+
+  const canEdit = hasPermission(profile.permissions, "servicos.edit")
+  const canDeleteFile =
+    hasPermission(profile.permissions, "servicos.generate_os") ||
+    hasPermission(profile.permissions, "servicos.delete")
+
+  if (!canEdit || !canDeleteFile) {
+    throw new Error("Voce nao possui permissao para excluir o anexo assinado da OS.")
+  }
+
+  const supabase = getSupabaseBrowserClient()
+  const nextOsStatus = getNextOsStatusAfterRemovingSignedAttachment(input.statusAtual)
+
+  const { data, error } = await supabase
+    .from("servicos")
+    .update({
+      os_assinada: false,
+      os_status: nextOsStatus,
+      os_assinada_nome: null,
+      os_assinada_mime_type: null,
+      os_assinada_storage_bucket: null,
+      os_assinada_storage_path: null,
+      os_assinada_tamanho: null,
+    })
+    .eq("id", input.servicoId)
+    .select("*")
+    .single()
+
+  if (error) throw new Error((error as any).message || (error as any).code || JSON.stringify(error))
+  const servico = mapDbToServico(data)
+
+  let storageRemoved = false
+  let storageErrorMessage = ""
+  if (input.storageBucket && input.storagePath) {
+    const { error: storageError } = await supabase.storage
+      .from(input.storageBucket)
+      .remove([input.storagePath])
+    if (storageError) {
+      storageErrorMessage = (storageError as any).message || (storageError as any).code || JSON.stringify(storageError)
+      console.error("Anexo desvinculado no banco, mas falhou ao remover do storage:", storageError)
+    } else {
+      storageRemoved = true
+    }
+  }
+
+  await safeAuditLogSupabase({
+    action: "delete",
+    entity: "servico_os",
+    entityId: servico.id,
+    entityLabel: input.arquivoNome || servico.osNumber || servico.id,
+    description: "Anexo assinado removido da OS.",
+    metadata: {
+      osNumber: input.osNumber || servico.osNumber,
+      clienteId: input.clienteId || servico.clienteId,
+      arquivo: input.arquivoNome || "",
+      storageBucket: input.storageBucket || "",
+      storagePath: input.storagePath || "",
+      storageRemoved,
+      ...(storageErrorMessage ? { storageError: storageErrorMessage } : {}),
+      nextOsStatus,
+    },
+  })
+
+  return servico
+}
+
+export async function attachOrReplaceOSAssinadaServicoSupabase(input: {
+  servicoId: string
+  osNumber?: string
+  clienteId?: string
+  arquivo: File
+  previousStorageBucket?: string
+  previousStoragePath?: string
+  previousArquivoNome?: string
+}): Promise<ServicoSupabaseItem> {
+  await assertPermissionSupabase("servicos.edit", "Voce nao possui permissao para atualizar o anexo assinado da OS.")
+  await assertPermissionSupabase("servicos.generate_os", "Voce nao possui permissao para anexar OS assinada.")
+
+  if (!OS_ASSINADA_ALLOWED_MIME_TYPES.includes(input.arquivo.type as (typeof OS_ASSINADA_ALLOWED_MIME_TYPES)[number])) {
+    throw new Error("Formato invalido. Envie um arquivo PDF, JPG ou PNG.")
+  }
+
+  const supabase = getSupabaseBrowserClient()
+  const bucket = "os-documentos"
+  const path = `${input.clienteId || "sem-cliente"}/${input.servicoId}/assinada-${Date.now()}-${sanitizeFileName(input.arquivo.name)}`
+
+  const { error: uploadError } = await supabase.storage.from(bucket).upload(path, input.arquivo, {
+    upsert: false,
+    contentType: input.arquivo.type || "application/octet-stream",
+  })
+
+  if (uploadError) {
+    throw new Error((uploadError as any).message || (uploadError as any).code || JSON.stringify(uploadError))
+  }
+
+  const { data, error: updateError } = await supabase
+    .from("servicos")
+    .update({
+      os_assinada: true,
+      os_status: "assinada_digitalizada",
+      os_assinada_nome: input.arquivo.name,
+      os_assinada_mime_type: input.arquivo.type || "application/octet-stream",
+      os_assinada_storage_bucket: bucket,
+      os_assinada_storage_path: path,
+      os_assinada_tamanho: Number(input.arquivo.size) || 0,
+    })
+    .eq("id", input.servicoId)
+    .select("*")
+    .single()
+
+  if (updateError) {
+    await supabase.storage.from(bucket).remove([path]).catch(() => undefined)
+    throw new Error((updateError as any).message || (updateError as any).code || JSON.stringify(updateError))
+  }
+
+  const servico = mapDbToServico(data)
+  const isReplacement = Boolean(input.previousStorageBucket && input.previousStoragePath)
+
+  let previousStorageRemoved = false
+  if (
+    isReplacement &&
+    input.previousStorageBucket &&
+    input.previousStoragePath &&
+    (input.previousStorageBucket !== bucket || input.previousStoragePath !== path)
+  ) {
+    const { error: removeOldError } = await supabase.storage
+      .from(input.previousStorageBucket)
+      .remove([input.previousStoragePath])
+    if (removeOldError) {
+      console.error("Novo anexo salvo, mas falhou ao remover arquivo anterior do storage:", removeOldError)
+    } else {
+      previousStorageRemoved = true
+    }
+  }
+
+  await safeAuditLogSupabase({
+    action: isReplacement ? "update" : "generate",
+    entity: "servico_os",
+    entityId: servico.id,
+    entityLabel: input.arquivo.name,
+    description: isReplacement ? "Anexo assinado da OS substituido." : "OS assinada anexada ao servico.",
+    metadata: {
+      osNumber: input.osNumber || servico.osNumber,
+      clienteId: input.clienteId || servico.clienteId,
+      arquivo: input.arquivo.name,
+      ...(isReplacement
+        ? {
+            previousArquivo: input.previousArquivoNome || "",
+            previousStoragePath: input.previousStoragePath || "",
+            previousStorageRemoved,
+          }
+        : {}),
+    },
+  })
+
+  return servico
 }

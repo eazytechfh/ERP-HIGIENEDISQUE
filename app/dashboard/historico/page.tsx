@@ -7,12 +7,22 @@ import { Input } from "@/components/ui/input"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog"
+import { ConfirmActionDialog } from "@/components/ui/confirm-action-dialog"
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs"
-import { Search, CheckCircle2, Clock, XCircle, Bell, Calendar, FileText, Eye, Paperclip, ChevronLeft, ChevronRight } from "lucide-react"
+import { Alert, AlertDescription } from "@/components/ui/alert"
+import { Search, CheckCircle2, Clock, XCircle, Bell, Calendar, FileText, Eye, Paperclip, ChevronLeft, ChevronRight, Trash2, Upload, Loader2, AlertCircle } from "lucide-react"
+import { useAccess } from "@/components/access-provider"
 import { toIsoDate } from "@/lib/flow-store"
 import { CLIENTE_COLUMNS_SELETOR, listClientesSupabase } from "@/lib/supabase/clientes-repo"
 import { mapClienteToServicoView } from "@/lib/supabase/clientes-view"
-import { getOSAssinadaArquivoUrl, listServicosSupabase } from "@/lib/supabase/servicos-repo"
+import {
+  attachOrReplaceOSAssinadaServicoSupabase,
+  getOSAssinadaArquivoUrl,
+  listServicosSupabase,
+  OS_ASSINADA_ALLOWED_MIME_TYPES,
+  removeOSAssinadaServicoSupabase,
+  type ServicoSupabaseItem,
+} from "@/lib/supabase/servicos-repo"
 import { extrairGarantiasServico, type GarantiaServicoItem, type SituacaoGarantia } from "@/lib/garantias-servicos"
 import { buildPrintDocument, openPrintWindow, splitSavedOSDocumentHtml } from "@/components/os-generation/print-utils"
 
@@ -31,6 +41,7 @@ type ServicoHistorico = {
   clienteId: string
   nome: string
   data: string
+  rawStatus: ServicoSupabaseItem["status"]
   status: "Realizado" | "Programado" | "Cancelado" | "Em execucao"
   valor: number
   observacao: string
@@ -66,6 +77,7 @@ function normalizeSearch(value: string): string {
 }
 
 export default function HistoricoPage() {
+  const { can } = useAccess()
   const [listaClientesModo, setListaClientesModo] = useState<ListaClientesModo>("com_servicos")
   const [searchTerm, setSearchTerm] = useState("")
   const [selectedCliente, setSelectedCliente] = useState<ClienteResumo | null>(null)
@@ -77,8 +89,17 @@ export default function HistoricoPage() {
   const [servicos, setServicos] = useState<ServicoHistorico[]>([])
   const [selectedServico, setSelectedServico] = useState<ServicoHistorico | null>(null)
   const [showOSDialog, setShowOSDialog] = useState(false)
+  const [servicoParaExcluirAnexo, setServicoParaExcluirAnexo] = useState<ServicoHistorico | null>(null)
+  const [isDeletingAnexo, setIsDeletingAnexo] = useState(false)
+  const [uploadingServicoId, setUploadingServicoId] = useState<string | null>(null)
+  const [feedback, setFeedback] = useState<{ type: "success" | "error"; message: string } | null>(null)
 
   const clientesRequestIdRef = useRef(0)
+  const fileInputRef = useRef<HTMLInputElement>(null)
+  const uploadTargetServicoRef = useRef<ServicoHistorico | null>(null)
+
+  const canExcluirAnexo = can("servicos.edit") && (can("servicos.generate_os") || can("servicos.delete"))
+  const canAnexarOuSubstituir = can("servicos.edit") && can("servicos.generate_os")
 
   const loadClientes = useCallback(async (page: number, search: string) => {
     const requestId = ++clientesRequestIdRef.current
@@ -125,6 +146,7 @@ export default function HistoricoPage() {
             clienteId: s.clienteId,
             nome: s.servico,
             data: toIsoDate(s.data) || s.data,
+            rawStatus: s.status,
             status: statusMap[s.status] ?? "Programado",
             valor: 0,
             observacao: s.baixaObservacao || `OS ${s.osNumber} registrada no sistema`,
@@ -252,6 +274,42 @@ export default function HistoricoPage() {
     openPrintWindow(serviceOrderHtml, `OS ${selectedServico.osNumber}`)
   }
 
+  const showFeedbackMessage = useCallback((type: "success" | "error", message: string) => {
+    setFeedback({ type, message })
+    if (type === "success") {
+      setTimeout(() => {
+        setFeedback((current) => (current?.message === message ? null : current))
+      }, 4000)
+    }
+  }, [])
+
+  const applyUpdatedServicoAttachment = useCallback((updated: ServicoSupabaseItem) => {
+    setServicos((prev) =>
+      prev.map((item) =>
+        item.id === updated.id
+          ? {
+              ...item,
+              osAssinada: updated.osAssinada,
+              osAssinadaNome: updated.osAssinadaNome,
+              osAssinadaStorageBucket: updated.osAssinadaStorageBucket,
+              osAssinadaStoragePath: updated.osAssinadaStoragePath,
+            }
+          : item,
+      ),
+    )
+    setSelectedServico((prev) =>
+      prev && prev.id === updated.id
+        ? {
+            ...prev,
+            osAssinada: updated.osAssinada,
+            osAssinadaNome: updated.osAssinadaNome,
+            osAssinadaStorageBucket: updated.osAssinadaStorageBucket,
+            osAssinadaStoragePath: updated.osAssinadaStoragePath,
+          }
+        : prev,
+    )
+  }, [])
+
   const handleAbrirAnexoAssinado = async (servico: ServicoHistorico) => {
     if (!servico.osAssinadaStorageBucket || !servico.osAssinadaStoragePath) return
     try {
@@ -259,6 +317,81 @@ export default function HistoricoPage() {
       window.open(signedUrl, "_blank", "noopener,noreferrer")
     } catch (error) {
       console.error("Falha ao abrir anexo assinado da OS", error)
+      showFeedbackMessage("error", error instanceof Error ? error.message : "Falha ao abrir anexo assinado da OS.")
+    }
+  }
+
+  const handleConfirmarExclusaoAnexo = async () => {
+    if (!servicoParaExcluirAnexo) return
+    setIsDeletingAnexo(true)
+    setFeedback(null)
+    try {
+      const updated = await removeOSAssinadaServicoSupabase({
+        servicoId: servicoParaExcluirAnexo.id,
+        osNumber: servicoParaExcluirAnexo.osNumber,
+        clienteId: servicoParaExcluirAnexo.clienteId,
+        statusAtual: servicoParaExcluirAnexo.rawStatus,
+        arquivoNome: servicoParaExcluirAnexo.osAssinadaNome,
+        storageBucket: servicoParaExcluirAnexo.osAssinadaStorageBucket,
+        storagePath: servicoParaExcluirAnexo.osAssinadaStoragePath,
+      })
+      applyUpdatedServicoAttachment(updated)
+      showFeedbackMessage("success", `Anexo assinado da ${servicoParaExcluirAnexo.osNumber} excluído com sucesso.`)
+      setServicoParaExcluirAnexo(null)
+    } catch (error) {
+      console.error("Falha ao excluir anexo assinado da OS", error)
+      showFeedbackMessage("error", error instanceof Error ? error.message : "Falha ao excluir anexo assinado da OS.")
+    } finally {
+      setIsDeletingAnexo(false)
+    }
+  }
+
+  const handleIniciarUploadAnexo = (servico: ServicoHistorico) => {
+    if (!canAnexarOuSubstituir || uploadingServicoId) return
+    uploadTargetServicoRef.current = servico
+    if (fileInputRef.current) {
+      fileInputRef.current.value = ""
+      fileInputRef.current.click()
+    }
+  }
+
+  const handleFileSelected = async (event: React.ChangeEvent<HTMLInputElement>) => {
+    const file = event.target.files?.[0]
+    event.target.value = ""
+    const targetServico = uploadTargetServicoRef.current
+    uploadTargetServicoRef.current = null
+    if (!file || !targetServico) return
+
+    if (!OS_ASSINADA_ALLOWED_MIME_TYPES.includes(file.type as (typeof OS_ASSINADA_ALLOWED_MIME_TYPES)[number])) {
+      showFeedbackMessage("error", "Formato inválido. Envie um arquivo PDF, JPG ou PNG.")
+      return
+    }
+
+    const isReplacement = Boolean(targetServico.osAssinada && targetServico.osAssinadaStoragePath)
+    setUploadingServicoId(targetServico.id)
+    setFeedback(null)
+    try {
+      const updated = await attachOrReplaceOSAssinadaServicoSupabase({
+        servicoId: targetServico.id,
+        osNumber: targetServico.osNumber,
+        clienteId: targetServico.clienteId,
+        arquivo: file,
+        previousStorageBucket: isReplacement ? targetServico.osAssinadaStorageBucket : undefined,
+        previousStoragePath: isReplacement ? targetServico.osAssinadaStoragePath : undefined,
+        previousArquivoNome: isReplacement ? targetServico.osAssinadaNome : undefined,
+      })
+      applyUpdatedServicoAttachment(updated)
+      showFeedbackMessage(
+        "success",
+        isReplacement
+          ? `Anexo assinado da ${targetServico.osNumber} substituído com sucesso.`
+          : `Anexo assinado da ${targetServico.osNumber} enviado com sucesso.`,
+      )
+    } catch (error) {
+      console.error("Falha ao enviar anexo assinado da OS", error)
+      showFeedbackMessage("error", error instanceof Error ? error.message : "Falha ao enviar anexo assinado da OS.")
+    } finally {
+      setUploadingServicoId(null)
     }
   }
 
@@ -267,9 +400,31 @@ export default function HistoricoPage() {
       <ErpHeader />
       <main className="container mx-auto px-4 py-8">
         <div className="mb-6">
-          <h1 className="mb-2 text-3xl font-bold text-foreground">Historico de Servicos</h1>
-          <p className="text-muted-foreground">Visualize os servicos interligados ao cadastro e as OS geradas.</p>
+          <h1 className="mb-2 text-3xl font-bold text-foreground">Histórico de Serviços</h1>
+          <p className="text-muted-foreground">Visualize os serviços interligados ao cadastro e as OS geradas.</p>
         </div>
+
+        <input
+          ref={fileInputRef}
+          type="file"
+          accept=".pdf,.jpg,.jpeg,.png"
+          onChange={(e) => void handleFileSelected(e)}
+          className="hidden"
+        />
+
+        {feedback && (
+          <Alert
+            variant={feedback.type === "error" ? "destructive" : "default"}
+            className={`mb-6 ${feedback.type === "success" ? "border-green-200 bg-green-50 text-green-800" : ""}`}
+          >
+            {feedback.type === "error" ? (
+              <AlertCircle className="h-4 w-4" />
+            ) : (
+              <CheckCircle2 className="h-4 w-4 text-green-600" />
+            )}
+            <AlertDescription>{feedback.message}</AlertDescription>
+          </Alert>
+        )}
 
         <div className="grid grid-cols-1 gap-6 lg:grid-cols-3">
           {/* Painel esquerdo — lista paginada de clientes */}
@@ -387,7 +542,7 @@ export default function HistoricoPage() {
                 <CardContent className="flex items-center justify-center py-16">
                   <div className="text-center">
                     <FileText className="mx-auto mb-4 h-16 w-16 text-muted-foreground" />
-                    <p className="text-muted-foreground">Selecione um cliente para visualizar o historico</p>
+                    <p className="text-muted-foreground">Selecione um cliente para visualizar o histórico</p>
                   </div>
                 </CardContent>
               </Card>
@@ -422,13 +577,13 @@ export default function HistoricoPage() {
 
                 <Card>
                   <CardHeader>
-                    <CardTitle>Servicos Cadastrados</CardTitle>
-                    <CardDescription>Historico completo de servicos para {selectedCliente.nome}</CardDescription>
+                    <CardTitle>Serviços Cadastrados</CardTitle>
+                    <CardDescription>Histórico completo de serviços para {selectedCliente.nome}</CardDescription>
                   </CardHeader>
                   <CardContent>
                     <div className="space-y-4">
                       {clienteServicos.length === 0 ? (
-                        <p className="py-8 text-center text-muted-foreground">Nenhum servico cadastrado para este cliente</p>
+                        <p className="py-8 text-center text-muted-foreground">Nenhum serviço cadastrado para este cliente</p>
                       ) : (
                         clienteServicos.map((servico) => (
                           <div key={servico.id} className="rounded-lg border border-border p-4 transition-shadow hover:shadow-md">
@@ -464,9 +619,52 @@ export default function HistoricoPage() {
                                 Ver OS
                               </Button>
                               {servico.osAssinada && servico.osAssinadaStoragePath ? (
-                                <Button variant="outline" size="sm" onClick={() => void handleAbrirAnexoAssinado(servico)}>
-                                  <Paperclip className="mr-2 h-4 w-4" />
-                                  Ver anexo assinado
+                                <>
+                                  <Button variant="outline" size="sm" onClick={() => void handleAbrirAnexoAssinado(servico)}>
+                                    <Paperclip className="mr-2 h-4 w-4" />
+                                    Ver anexo assinado
+                                  </Button>
+                                  {canAnexarOuSubstituir ? (
+                                    <Button
+                                      variant="outline"
+                                      size="sm"
+                                      disabled={uploadingServicoId === servico.id || isDeletingAnexo}
+                                      onClick={() => handleIniciarUploadAnexo(servico)}
+                                    >
+                                      {uploadingServicoId === servico.id ? (
+                                        <Loader2 className="mr-2 h-4 w-4 animate-spin" />
+                                      ) : (
+                                        <Upload className="mr-2 h-4 w-4" />
+                                      )}
+                                      Substituir anexo
+                                    </Button>
+                                  ) : null}
+                                  {canExcluirAnexo ? (
+                                    <Button
+                                      variant="outline"
+                                      size="sm"
+                                      disabled={uploadingServicoId === servico.id || isDeletingAnexo}
+                                      onClick={() => setServicoParaExcluirAnexo(servico)}
+                                      className="text-destructive hover:text-destructive"
+                                    >
+                                      <Trash2 className="mr-2 h-4 w-4" />
+                                      Excluir anexo
+                                    </Button>
+                                  ) : null}
+                                </>
+                              ) : canAnexarOuSubstituir ? (
+                                <Button
+                                  variant="outline"
+                                  size="sm"
+                                  disabled={uploadingServicoId === servico.id}
+                                  onClick={() => handleIniciarUploadAnexo(servico)}
+                                >
+                                  {uploadingServicoId === servico.id ? (
+                                    <Loader2 className="mr-2 h-4 w-4 animate-spin" />
+                                  ) : (
+                                    <Upload className="mr-2 h-4 w-4" />
+                                  )}
+                                  Anexar OS assinada
                                 </Button>
                               ) : null}
                             </div>
@@ -479,7 +677,7 @@ export default function HistoricoPage() {
 
                 <Card>
                   <CardHeader>
-                    <CardTitle>Historico de Notificacoes</CardTitle>
+                    <CardTitle>Histórico de Notificacoes</CardTitle>
                     <CardDescription>Registro das atualizacoes de OS por cliente</CardDescription>
                   </CardHeader>
                   <CardContent>
@@ -493,7 +691,7 @@ export default function HistoricoPage() {
                             <div className="flex-1">
                               <p className="text-sm font-medium text-foreground">{notificacao.tipo}</p>
                               <p className="text-sm text-muted-foreground">
-                                Atualizacao no servico <span className="font-medium">{notificacao.servico}</span> em {formatDate(notificacao.dataEnvio)}
+                                Atualizacao no serviço <span className="font-medium">{notificacao.servico}</span> em {formatDate(notificacao.dataEnvio)}
                               </p>
                             </div>
                           </div>
@@ -511,7 +709,7 @@ export default function HistoricoPage() {
           <DialogContent className="max-h-[95vh] w-[96vw] overflow-y-auto sm:max-w-[1200px]">
             <DialogHeader>
               <DialogTitle>Preview da OS</DialogTitle>
-              <DialogDescription>Visualizacao do documento salvo da ordem de servico.</DialogDescription>
+              <DialogDescription>Visualizacao do documento salvo da ordem de serviço.</DialogDescription>
             </DialogHeader>
             {selectedServico && (
               <div className="space-y-4 text-sm">
@@ -521,12 +719,12 @@ export default function HistoricoPage() {
                 </div>
                 <Card>
                   <CardContent className="space-y-2 pt-4">
-                    <p><span className="text-muted-foreground">Servico:</span> {selectedServico.nome}</p>
+                    <p><span className="text-muted-foreground">Serviço:</span> {selectedServico.nome}</p>
                     <p><span className="text-muted-foreground">Cliente:</span> {selectedServico.cliente}</p>
                     <p><span className="text-muted-foreground">Local:</span> {selectedServico.local || "-"}</p>
                     <p><span className="text-muted-foreground">Data:</span> {formatDate(selectedServico.data)}</p>
                     <p><span className="text-muted-foreground">Horario:</span> {selectedServico.horario || "-"}</p>
-                    <p><span className="text-muted-foreground">Tecnico:</span> {selectedServico.tecnico || "-"}</p>
+                    <p><span className="text-muted-foreground">Técnico:</span> {selectedServico.tecnico || "-"}</p>
                     <p><span className="text-muted-foreground">OS assinada:</span> {selectedServico.osAssinada ? (selectedServico.osAssinadaNome || "Arquivo anexado") : "Nao"}</p>
                   </CardContent>
                 </Card>
@@ -539,14 +737,57 @@ export default function HistoricoPage() {
                     />
                   </div>
                 ) : (
-                  <p className="text-xs text-amber-600">Esta OS ainda nao possui documento salvo.</p>
+                  <p className="text-xs text-amber-600">Esta OS ainda não possui documento salvo.</p>
                 )}
               </div>
             )}
-            <DialogFooter>
+            <DialogFooter className="flex-wrap gap-2">
               {selectedServico?.osAssinada && selectedServico.osAssinadaStoragePath ? (
-                <Button variant="outline" onClick={() => void handleAbrirAnexoAssinado(selectedServico)} className="bg-transparent">
-                  Ver anexo assinado
+                <>
+                  <Button variant="outline" onClick={() => void handleAbrirAnexoAssinado(selectedServico)} className="bg-transparent">
+                    <Paperclip className="mr-2 h-4 w-4" />
+                    Ver anexo assinado
+                  </Button>
+                  {canAnexarOuSubstituir ? (
+                    <Button
+                      variant="outline"
+                      disabled={uploadingServicoId === selectedServico.id || isDeletingAnexo}
+                      onClick={() => handleIniciarUploadAnexo(selectedServico)}
+                      className="bg-transparent"
+                    >
+                      {uploadingServicoId === selectedServico.id ? (
+                        <Loader2 className="mr-2 h-4 w-4 animate-spin" />
+                      ) : (
+                        <Upload className="mr-2 h-4 w-4" />
+                      )}
+                      Substituir anexo
+                    </Button>
+                  ) : null}
+                  {canExcluirAnexo ? (
+                    <Button
+                      variant="outline"
+                      disabled={uploadingServicoId === selectedServico.id || isDeletingAnexo}
+                      onClick={() => setServicoParaExcluirAnexo(selectedServico)}
+                      className="bg-transparent text-destructive hover:text-destructive"
+                    >
+                      <Trash2 className="mr-2 h-4 w-4" />
+                      Excluir anexo
+                    </Button>
+                  ) : null}
+                </>
+              ) : selectedServico && canAnexarOuSubstituir ? (
+                <Button
+                  variant="outline"
+                  disabled={uploadingServicoId === selectedServico.id}
+                  onClick={() => handleIniciarUploadAnexo(selectedServico)}
+                  className="bg-transparent"
+                >
+                  {uploadingServicoId === selectedServico.id ? (
+                    <Loader2 className="mr-2 h-4 w-4 animate-spin" />
+                  ) : (
+                    <Upload className="mr-2 h-4 w-4" />
+                  )}
+                  Anexar OS assinada
                 </Button>
               ) : null}
               {selectedServico?.osDocumentoHtml ? (
@@ -560,6 +801,30 @@ export default function HistoricoPage() {
             </DialogFooter>
           </DialogContent>
         </Dialog>
+
+        <ConfirmActionDialog
+          open={Boolean(servicoParaExcluirAnexo)}
+          title="Excluir anexo assinado"
+          description="Tem certeza que deseja excluir o anexo assinado desta Ordem de Serviço?"
+          details={
+            servicoParaExcluirAnexo
+              ? [
+                  { label: "OS", value: servicoParaExcluirAnexo.osNumber },
+                  { label: "Serviço", value: servicoParaExcluirAnexo.nome },
+                  { label: "Cliente", value: servicoParaExcluirAnexo.cliente },
+                  { label: "Arquivo", value: servicoParaExcluirAnexo.osAssinadaNome || "Anexo assinado" },
+                ]
+              : undefined
+          }
+          warningMessage="O arquivo será removido do armazenamento e a OS voltará a constar sem assinatura digitalizada."
+          confirmLabel="Excluir anexo"
+          cancelLabel="Cancelar"
+          isLoading={isDeletingAnexo}
+          onConfirm={() => void handleConfirmarExclusaoAnexo()}
+          onCancel={() => {
+            if (!isDeletingAnexo) setServicoParaExcluirAnexo(null)
+          }}
+        />
       </main>
     </div>
   )
