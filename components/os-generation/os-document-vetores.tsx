@@ -6,7 +6,7 @@ import { DOCUMENTO_PRAGA_LABELS, type PragaAlvo } from "./pragas-vetores"
 import type { ConsumoItem } from "./consumo-estoque-card"
 import { getVetoresPrintDensityClass } from "./vetores-print-density"
 
-// Empresa Info (mock - pode vir de configuraÃ§Ãµes do sistema)
+// Empresa Info (mock - pode vir de configurações do sistema)
 const empresaInfo = {
   nome: "Higiene Disque Higienizacoes Ltda",
   endereco: "Av Sao Gualter, 200, lote 71 B - Piratininga",

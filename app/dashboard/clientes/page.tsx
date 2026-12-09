@@ -444,7 +444,7 @@ const handleSubmit = async (action: "salvar" | "contrato" | "servico") => {
     }
   } catch (error) {
     console.error("Falha ao salvar cliente", error)
-    alert("Falha ao salvar cliente. Verifique permiss?es/perfil e tente novamente.")
+    alert("Falha ao salvar cliente. Verifique permissões/perfil e tente novamente.")
   } finally {
     setIsSavingCliente(false)
   }
@@ -471,7 +471,7 @@ const handleSubmit = async (action: "salvar" | "contrato" | "servico") => {
   }
 
   const handleDelete = async (cliente: Cliente) => {
-    const confirmed = window.confirm(`Excluir o cliente "${cliente.nome}"? Esta a??o n?o pode ser desfeita.`)
+    const confirmed = window.confirm(`Excluir o cliente "${cliente.nome}"? Esta ação não pode ser desfeita.`)
     if (!confirmed) return
 
     try {
@@ -493,7 +493,7 @@ const handleSubmit = async (action: "salvar" | "contrato" | "servico") => {
       }
     } catch (error) {
       console.error("Falha ao excluir cliente", error)
-      alert("Falha ao excluir cliente. Verifique permiss?es/perfil e tente novamente.")
+      alert("Falha ao excluir cliente. Verifique permissões/perfil e tente novamente.")
     }
   }
 

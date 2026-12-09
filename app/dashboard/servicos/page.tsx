@@ -1424,7 +1424,7 @@ function ServicosAgendadosContent({
               onClick={() => exportarCSV(servicosFiltrados)}
             >
               <FileText className="h-4 w-4" />
-              Exportar p?gina CSV
+              Exportar página CSV
             </Button>
           </div>
         </CardHeader>
@@ -1530,10 +1530,10 @@ function ServicosAgendadosContent({
             )}
           </div>
           <div className="mt-4 flex items-center justify-between gap-3 text-sm">
-            <span>{total} servi?o(s) encontrado(s) ? P?gina {pagina} de {Math.max(1, Math.ceil(total / tamanhoPagina))}</span>
+            <span>{total} serviço(s) encontrado(s) · Página {pagina} de {Math.max(1, Math.ceil(total / tamanhoPagina))}</span>
             <div className="flex gap-2">
               <Button variant="outline" size="sm" disabled={carregando || pagina <= 1} onClick={() => setPagina((p) => p - 1)}>Anterior</Button>
-              <Button variant="outline" size="sm" disabled={carregando || pagina * tamanhoPagina >= total} onClick={() => setPagina((p) => p + 1)}>Pr?xima</Button>
+              <Button variant="outline" size="sm" disabled={carregando || pagina * tamanhoPagina >= total} onClick={() => setPagina((p) => p + 1)}>Próxima</Button>
             </div>
           </div>
         </CardContent>
