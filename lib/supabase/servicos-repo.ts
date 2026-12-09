@@ -4,6 +4,7 @@ import { hasPermission } from "@/lib/access-control"
 import { safeAuditLogSupabase } from "@/lib/supabase/audit-log-repo"
 import { getSupabaseBrowserClient } from "@/lib/supabase/client"
 import { assertPermissionSupabase, getCurrentUserAccessProfileSupabase } from "@/lib/supabase/profiles-repo"
+import { buildServicosListQuery, type ServicosListFilters } from "@/lib/servicos-list-query"
 
 export type ServicoSupabaseItem = {
   id: string
@@ -179,6 +180,12 @@ export async function listServicosSupabaseDashboard(): Promise<ServicoSupabaseIt
 }
 
 // Para histórico e página de serviços: carrega tudo incluindo os_documento_html.
+export async function listServicosPaginadosSupabase(filters: ServicosListFilters): Promise<{ items: ServicoSupabaseItem[]; count: number }> {
+  const { data, error, count } = await buildServicosListQuery(getSupabaseBrowserClient(), filters)
+  if (error) throw new Error(error.message || 'Não foi possível carregar os serviços.')
+  return { items: (data || []).map(mapDbToServico), count: count ?? 0 }
+}
+
 export async function listServicosSupabase(): Promise<ServicoSupabaseItem[]> {
   const supabase = getSupabaseBrowserClient()
   const { data, error } = await supabase

@@ -66,7 +66,7 @@ import { listEquipeMembrosSupabase, type EquipeMembroInput } from "@/lib/supabas
 import { cancelLancamentoServicoSupabase, cancelReceitaProgramadaServicoSupabase, listFinanceiroCategoriasSupabase, type FinanceiroCategoriaItem, upsertReceitaServicoSupabase } from "@/lib/supabase/financeiro-repo"
 import { listProdutosSupabase } from "@/lib/supabase/estoque-repo"
 import { MAX_PARCELAS, MAX_PARCELAS_CARTAO, isFormaCartao } from "@/lib/financeiro-calculos"
-import { listServicosSupabase, upsertServicoSupabase, deleteServicoSupabase, uploadOSAssinadaServicoSupabase, listTiposServicoSupabase, upsertTipoServicoSupabase, deleteTipoServicoSupabase, type ServicoSupabaseItem, type TipoServico } from "@/lib/supabase/servicos-repo"
+import { listServicosSupabase, listServicosPaginadosSupabase, upsertServicoSupabase, deleteServicoSupabase, uploadOSAssinadaServicoSupabase, listTiposServicoSupabase, upsertTipoServicoSupabase, deleteTipoServicoSupabase, type ServicoSupabaseItem, type TipoServico } from "@/lib/supabase/servicos-repo"
 import { deleteServicoRascunhoSupabase, listServicosRascunhosSupabase, upsertServicoRascunhoSupabase, type ServicoRascunho } from "@/lib/supabase/servicos-rascunhos-repo"
 import { getSupabaseBrowserClient } from "@/lib/supabase/client"
 import { listVeiculosSupabase } from "@/lib/supabase/veiculos-repo"
@@ -1212,6 +1212,7 @@ function GarantiasContent({
 
 function ServicosAgendadosContent({
   servicos,
+  onCarregarServicos,
   onVerOS,
   onImprimirOS,
   onImprimirCertificado,
@@ -1224,6 +1225,7 @@ function ServicosAgendadosContent({
   onExcluirOS,
 }: {
   servicos: ServicoAgendado[]
+  onCarregarServicos: (items: ServicoSupabaseItem[]) => void
   onVerOS: (servico: ServicoAgendado) => void
   onImprimirOS: (servico: ServicoAgendado) => void
   onImprimirCertificado: (servico: ServicoAgendado) => void
@@ -1240,6 +1242,30 @@ function ServicosAgendadosContent({
   const [filtroDataInicio, setFiltroDataInicio] = useState("")
   const [filtroDataFim, setFiltroDataFim] = useState("")
   const [filtroTexto, setFiltroTexto] = useState("")
+  const [pagina, setPagina] = useState(1)
+  const [total, setTotal] = useState(0)
+  const [idsPagina, setIdsPagina] = useState<string[]>([])
+  const [carregando, setCarregando] = useState(true)
+  const [erroLista, setErroLista] = useState("")
+  const tamanhoPagina = 25
+
+  useEffect(() => {
+    let ativo = true
+    setCarregando(true)
+    const timer = setTimeout(() => {
+      listServicosPaginadosSupabase({ search: filtroTexto, status: filtroStatus, assinatura: filtroAssinatura, inicio: filtroDataInicio, fim: filtroDataFim, page: pagina, pageSize: tamanhoPagina })
+        .then(({ items, count }) => {
+          if (!ativo) return
+          onCarregarServicos(items)
+          setIdsPagina(items.map((item) => item.id))
+          setTotal(count)
+          setErroLista("")
+        })
+        .catch((error) => { if (ativo) setErroLista(getErrorMessage(error)) })
+        .finally(() => { if (ativo) setCarregando(false) })
+    }, 300)
+    return () => { ativo = false; clearTimeout(timer) }
+  }, [filtroTexto, filtroStatus, filtroAssinatura, filtroDataInicio, filtroDataFim, pagina, onCarregarServicos])
 
   const osAssinada = useCallback((servico: ServicoAgendado) =>
     typeof servico.osFoiAssinada === "boolean" ? servico.osFoiAssinada : servico.osStatus === "assinada_digitalizada",
@@ -1248,7 +1274,7 @@ function ServicosAgendadosContent({
 
   const servicosFiltrados = useMemo(() => {
     const termo = filtroTexto.trim().toLowerCase()
-    return servicos.filter((servico) => {
+    return idsPagina.map((id) => servicos.find((servico) => servico.id === id)).filter((servico): servico is ServicoAgendado => Boolean(servico)).filter((servico) => {
       if (filtroAssinatura === "assinadas" && !osAssinada(servico)) return false
       if (filtroAssinatura === "sem_assinatura" && osAssinada(servico)) return false
       if (filtroStatus !== "todos" && servico.status !== filtroStatus) return false
@@ -1272,7 +1298,7 @@ function ServicosAgendadosContent({
       return true
     })
   },
-    [servicos, filtroAssinatura, filtroStatus, filtroDataInicio, filtroDataFim, filtroTexto, osAssinada]
+    [servicos, idsPagina, filtroAssinatura, filtroStatus, filtroDataInicio, filtroDataFim, filtroTexto, osAssinada]
   )
 
   return (
@@ -1327,14 +1353,14 @@ function ServicosAgendadosContent({
                 <Input
                   placeholder="Cliente, OS, técnico, local..."
                   value={filtroTexto}
-                  onChange={(e) => setFiltroTexto(e.target.value)}
+                  onChange={(e) => { setPagina(1); setFiltroTexto(e.target.value) }}
                   className="pl-9"
                 />
               </div>
             </div>
             <div className="w-full md:w-[180px]">
               <Label className="text-xs text-muted-foreground">Status</Label>
-              <Select value={filtroStatus} onValueChange={(value) => setFiltroStatus(value as "todos" | StatusAgendado)}>
+              <Select value={filtroStatus} onValueChange={(value) => { setPagina(1); setFiltroStatus(value as "todos" | StatusAgendado) }}>
                 <SelectTrigger>
                   <SelectValue />
                 </SelectTrigger>
@@ -1353,7 +1379,7 @@ function ServicosAgendadosContent({
                 <input
                   type="date"
                   value={filtroDataInicio}
-                  onChange={(e) => setFiltroDataInicio(e.target.value)}
+                  onChange={(e) => { setPagina(1); setFiltroDataInicio(e.target.value) }}
                   className="flex h-9 w-full rounded-md border border-input bg-background px-3 py-1 text-sm shadow-sm transition-colors placeholder:text-muted-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
                 />
               </div>
@@ -1362,7 +1388,7 @@ function ServicosAgendadosContent({
                 <input
                   type="date"
                   value={filtroDataFim}
-                  onChange={(e) => setFiltroDataFim(e.target.value)}
+                  onChange={(e) => { setPagina(1); setFiltroDataFim(e.target.value) }}
                   className="flex h-9 w-full rounded-md border border-input bg-background px-3 py-1 text-sm shadow-sm transition-colors placeholder:text-muted-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
                 />
               </div>
@@ -1371,7 +1397,7 @@ function ServicosAgendadosContent({
                   variant="ghost"
                   size="icon"
                   className="h-9 w-9 shrink-0"
-                  onClick={() => { setFiltroDataInicio(""); setFiltroDataFim("") }}
+                  onClick={() => { setPagina(1); setFiltroDataInicio(""); setFiltroDataFim("") }}
                   title="Limpar período"
                 >
                   <X className="h-4 w-4" />
@@ -1380,7 +1406,7 @@ function ServicosAgendadosContent({
             </div>
             <div className="w-full md:w-[180px]">
               <Label className="text-xs text-muted-foreground">Assinatura da OS</Label>
-              <Select value={filtroAssinatura} onValueChange={(value) => setFiltroAssinatura(value as "todos" | "assinadas" | "sem_assinatura")}>
+              <Select value={filtroAssinatura} onValueChange={(value) => { setPagina(1); setFiltroAssinatura(value as "todos" | "assinadas" | "sem_assinatura") }}>
                 <SelectTrigger>
                   <SelectValue />
                 </SelectTrigger>
@@ -1398,7 +1424,7 @@ function ServicosAgendadosContent({
               onClick={() => exportarCSV(servicosFiltrados)}
             >
               <FileText className="h-4 w-4" />
-              Exportar CSV
+              Exportar p?gina CSV
             </Button>
           </div>
         </CardHeader>
@@ -1495,11 +1521,20 @@ function ServicosAgendadosContent({
                 </div>
               </div>
             ))}
-            {servicosFiltrados.length === 0 && (
+            {erroLista && <div role="alert" className="text-sm text-red-600">Não foi possível carregar os serviços: {erroLista}</div>}
+            {carregando && <div className="text-sm text-muted-foreground">Carregando serviços...</div>}
+            {!carregando && !erroLista && servicosFiltrados.length === 0 && (
               <div className="border rounded-lg p-6 text-sm text-muted-foreground text-center">
                 Nenhuma OS encontrada para o filtro selecionado.
               </div>
             )}
+          </div>
+          <div className="mt-4 flex items-center justify-between gap-3 text-sm">
+            <span>{total} servi?o(s) encontrado(s) ? P?gina {pagina} de {Math.max(1, Math.ceil(total / tamanhoPagina))}</span>
+            <div className="flex gap-2">
+              <Button variant="outline" size="sm" disabled={carregando || pagina <= 1} onClick={() => setPagina((p) => p - 1)}>Anterior</Button>
+              <Button variant="outline" size="sm" disabled={carregando || pagina * tamanhoPagina >= total} onClick={() => setPagina((p) => p + 1)}>Pr?xima</Button>
+            </div>
           </div>
         </CardContent>
       </Card>
@@ -1539,6 +1574,9 @@ export default function ServicosPage() {
   const [pageError, setPageError] = useState("")
   const [rascunhos, setRascunhos] = useState<ServicoRascunho[]>([])
   const [rascunhoAtualId, setRascunhoAtualId] = useState<string | null>(null)
+  const carregarServicosDaLista = useCallback((items: ServicoSupabaseItem[]) => {
+    setServicosDb((prev) => [...prev.filter((existing) => !items.some((item) => item.id === existing.id)), ...items])
+  }, [])
   const [showRascunhosDialog, setShowRascunhosDialog] = useState(false)
   const [isSavingDraft, setIsSavingDraft] = useState(false)
   const [isLoadingDrafts, setIsLoadingDrafts] = useState(false)
@@ -1653,7 +1691,7 @@ export default function ServicosPage() {
         )
         setProdutosData(produtosRows)
         setCategoriasFinanceirasReceita(categoriasReceitaRows.filter((item) => item.ativo))
-        setServicosDb(servicosRows)
+        setServicosDb((prev) => [...servicosRows.filter((row) => !prev.some((item) => item.id === row.id)), ...prev])
         setTiposServico(tiposRows)
         setPageError("")
       } catch (error) {
@@ -4879,6 +4917,7 @@ const handleConfirmarAgendamentoFinal = async () => {
               onImprimirCertificado={handleImprimirCertificadoAgendado}
               onEditarOS={handleEditarOSAgendada}
               canEditOS={can("servicos.edit")}
+              onCarregarServicos={carregarServicosDaLista}
               onVerRecibo={handleVerReciboAgendado}
               onAtualizarStatus={handleAtualizarStatusAgendada}
               onSolicitarBaixa={handleSolicitarBaixaAgendada}
