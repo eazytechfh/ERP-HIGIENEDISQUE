@@ -17,7 +17,7 @@ const empresaInfo = {
   site: "www.higienedisque.com.br",
   cnpj: "36.490.092/0001-82",
   licencaAmbiental: "IN00457009",
-  validadeLicenca: "08/2027",
+  validadeLicenca: "08/2030",
   codigoInea: "UN63.01.01.87",
 }
 
