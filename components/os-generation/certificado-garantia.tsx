@@ -1,6 +1,7 @@
 "use client"
 
 import { forwardRef } from "react"
+import { certificadosInea } from "./certificados-inea"
 import { getCertificadoVetoresDensity } from "./certificado-vetores-density"
 
 const empresaInfo = {
@@ -10,7 +11,6 @@ const empresaInfo = {
   telefones: "(21)2626-3000  -  (21)2625-3233",
   email: "contato@higienedisque.com.br",
   site: "www.higienedisque.com.br",
-  certificadoInea: "CTA N IN004570",
   codigoInea: "UN63.01.01.87",
 }
 
@@ -26,7 +26,6 @@ export type CertificadoGarantiaData = {
   tipoServico?: "pragas" | "limpeza" | "gordura"
   osNumber: string
   dataServico: string
-  validadeCrv: string
   cliente: string
   pedido?: string
   endereco: string
@@ -70,7 +69,9 @@ function getDocumentoLabel(cpfCnpj: string): string {
 
 export const CertificadoGarantia = forwardRef<HTMLDivElement, CertificadoGarantiaProps>(
   ({ data, pageBreakBefore = false }, ref) => {
-    const textos = certificadoTextos[data.tipoServico || "pragas"]
+    const tipoServico = data.tipoServico || "pragas"
+    const textos = certificadoTextos[tipoServico]
+    const cta = tipoServico === "gordura" ? undefined : certificadosInea[tipoServico]
     const vetoresTableDensity = getCertificadoVetoresDensity(data.vetores.length)
     const vetorRowStyle = {
       height: `${vetoresTableDensity.rowHeightMm}mm`,
@@ -125,8 +126,8 @@ export const CertificadoGarantia = forwardRef<HTMLDivElement, CertificadoGaranti
             </tr>
             <tr>
               <InfoHeaderCell label="Código INEA" value={empresaInfo.codigoInea} />
-              <InfoHeaderCell label="Certificado INEA" value={empresaInfo.certificadoInea} />
-              <InfoHeaderCell label="Validade CRV" value={data.validadeCrv} />
+              <InfoHeaderCell label="CTA Nº" value={cta?.numero ?? "—"} />
+              <InfoHeaderCell label="Validade (CTA)" value={cta?.validade ?? "—"} />
               <InfoHeaderCell label="Data Serviço" value={data.dataServico} />
               <InfoHeaderCell label="Ordem Serviço" value={data.osNumber} />
             </tr>

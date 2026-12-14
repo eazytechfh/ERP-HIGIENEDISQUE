@@ -1,6 +1,7 @@
 ﻿"use client"
 
 import { forwardRef } from "react"
+import { certificadosInea } from "./certificados-inea"
 import type { DadosTecnicosVetores } from "./vetores-form"
 import { DOCUMENTO_PRAGA_LABELS, type PragaAlvo } from "./pragas-vetores"
 import type { ConsumoItem } from "./consumo-estoque-card"
@@ -18,7 +19,6 @@ const empresaInfo = {
   licencaAmbiental: "IN00457009",
   validadeLicenca: "08/2027",
   codigoInea: "UN63.01.01.87",
-  ctaNumero: "IN00457009",
 }
 
 function getDocumentoLabel(cpfCnpj: string): string {
@@ -209,7 +209,7 @@ export const OSDocumentVetores = forwardRef<HTMLDivElement, OSDocumentVetoresPro
             <div className="bg-gray-200 px-2 py-1 font-bold border-b border-black">
               INFORMACOES DA EMPRESA ESPECIALIZADA
             </div>
-            <div className="grid grid-cols-4 text-[10px]">
+            <div className="grid grid-cols-5 text-[10px]">
               <div className="border-r border-black p-1">
                 <p className="font-bold">Licenca Ambiental (LAS/LO)</p>
                 <p>{empresaInfo.licencaAmbiental}</p>
@@ -219,8 +219,12 @@ export const OSDocumentVetores = forwardRef<HTMLDivElement, OSDocumentVetoresPro
                 <p>{empresaInfo.validadeLicenca}</p>
               </div>
               <div className="border-r border-black p-1">
-                <p className="font-bold">CTA N</p>
-                <p>{empresaInfo.ctaNumero}</p>
+                <p className="font-bold">CTA Nº</p>
+                <p>{certificadosInea.pragas.numero}</p>
+              </div>
+              <div className="border-r border-black p-1">
+                <p className="font-bold">Validade (CTA)</p>
+                <p>{certificadosInea.pragas.validade}</p>
               </div>
               <div className="p-1">
                 <p className="font-bold">Codigo INEA</p>

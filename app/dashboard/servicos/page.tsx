@@ -3332,7 +3332,6 @@ const handleConfirmarAgendamentoFinal = async () => {
       tipoServico,
       osNumber: osNumberPreview,
       dataServico: formatDateBR(dataBase),
-      validadeCrv: "09/08/2027",
       cliente: clienteSelecionado.nome,
       pedido: contratoSelecionado?.numero || "",
       endereco: enderecoCompleto,

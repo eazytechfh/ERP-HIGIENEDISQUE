@@ -1,6 +1,7 @@
 "use client"
 
 import { forwardRef } from "react"
+import { certificadosInea } from "./certificados-inea"
 import type { DadosTecnicosLimpeza, Reservatorio } from "./limpeza-form"
 
 // Empresa Info (mock - pode vir de configuracoes do sistema)
@@ -13,8 +14,6 @@ const empresaInfo = {
   site: "www.higienedisque.com.br",
   cnpj: "36.490.092/0001-82",
   codigoInea: "UN63.01.01.87",
-  certificadoCRH: "CTA Nº IN 100962",
-  validadeCRH: "01/11/2029",
 }
 
 type ClienteInfo = {
@@ -161,12 +160,12 @@ export const OSDocumentLimpeza = forwardRef<HTMLDivElement, OSDocumentLimpezaPro
                 <p>{empresaInfo.codigoInea}</p>
               </div>
               <div className="border-r border-black p-1 text-center">
-                <p className="font-bold">Certificado Registro (CRH)</p>
-                <p>{empresaInfo.certificadoCRH}</p>
+                <p className="font-bold">CTA Nº</p>
+                <p>{certificadosInea.limpeza.numero}</p>
               </div>
               <div className="p-1 text-center">
-                <p className="font-bold">Validade (CRH)</p>
-                <p>{empresaInfo.validadeCRH}</p>
+                <p className="font-bold">Validade (CTA)</p>
+                <p>{certificadosInea.limpeza.validade}</p>
               </div>
             </div>
           </div>
