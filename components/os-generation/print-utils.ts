@@ -40,13 +40,20 @@ const OS_SECTION_END = "<!-- HD_OS_SECTION_END -->"
 const CERTIFICATE_SECTION_START = "<!-- HD_CERTIFICATE_SECTION_START -->"
 const CERTIFICATE_SECTION_END = "<!-- HD_CERTIFICATE_SECTION_END -->"
 
+export const OS_TEMPLATE_VERSION = "2026-12-14.1"
+
+export function isOutdatedOSTemplateError(error: unknown): boolean {
+  return typeof error === "object" && error !== null && "details" in error && error.details === "OS_TEMPLATE_OUTDATED"
+}
+
 export type SavedOSDocumentSections = {
   serviceOrderHtml: string
   certificateHtml: string
 }
 
 export function composeSavedOSDocumentHtml(serviceOrderHtml: string, certificateHtml = ""): string {
-  const serviceOrderSection = `${OS_SECTION_START}${serviceOrderHtml}${OS_SECTION_END}`
+  const templateMarker = `<!-- HD_OS_TEMPLATE_VERSION:${OS_TEMPLATE_VERSION} -->`
+  const serviceOrderSection = `${templateMarker}${OS_SECTION_START}${serviceOrderHtml}${OS_SECTION_END}`
   if (!certificateHtml) return serviceOrderSection
 
   return `${serviceOrderSection}${CERTIFICATE_SECTION_START}${certificateHtml}${CERTIFICATE_SECTION_END}`

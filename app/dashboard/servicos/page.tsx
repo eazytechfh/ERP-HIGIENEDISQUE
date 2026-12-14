@@ -53,7 +53,7 @@ import { classificarTipoOS, servicoSemGarantia } from "@/components/os-generatio
 import { RESPONSAVEL_TECNICA_NOME, RESPONSAVEL_TECNICA_REGISTRO } from "@/components/os-generation/responsavel-tecnica"
 import { PdfPreviewMock, type TipoOS } from "@/components/os-generation/pdf-preview-mock"
 import type { CertificadoGarantiaData } from "@/components/os-generation/certificado-garantia"
-import { buildPrintDocument, hasSavedCertificateHtml, openCertificatePrintWindow, openPrintDocument, openPrintWindow, splitSavedOSDocumentHtml } from "@/components/os-generation/print-utils"
+import { buildPrintDocument, hasSavedCertificateHtml, isOutdatedOSTemplateError, openCertificatePrintWindow, openPrintDocument, openPrintWindow, splitSavedOSDocumentHtml } from "@/components/os-generation/print-utils"
 import type { ConsumoItem, ItemEstoque } from "@/components/os-generation/consumo-estoque-card"
 import { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import { useRouter, useSearchParams } from "next/navigation"
@@ -3176,6 +3176,15 @@ const handleConfirmarAgendamentoFinal = async () => {
       }
     } catch (error) {
       console.error("Falha ao gerar a OS", error)
+      if (isOutdatedOSTemplateError(error)) {
+        setPageError(servicoEmEdicaoId
+          ? "O modelo da O.S. foi atualizado. Recarregue a página e abra a edição novamente para gerar uma nova prévia."
+          : "O modelo da O.S. foi atualizado. Salve um rascunho, recarregue a página e gere a prévia novamente.")
+        setToastMessage("Atualize a prévia da O.S. antes de confirmar.")
+        setShowToast(true)
+        setTimeout(() => setShowToast(false), 4500)
+        return
+      }
       setPageError("Não foi possível gerar a O.S. Nenhum número foi confirmado. Verifique sua conexão e tente novamente.")
       setToastMessage("A O.S. não foi gerada. Tente novamente.")
       setShowToast(true)

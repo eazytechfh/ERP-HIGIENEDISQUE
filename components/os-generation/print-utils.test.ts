@@ -1,4 +1,5 @@
 import assert from "node:assert/strict"
+import { readFileSync } from "node:fs"
 import test from "node:test"
 import * as printUtils from "./print-utils.ts"
 
@@ -6,6 +7,8 @@ import {
   buildPrintDocument,
   composeSavedOSDocumentHtml,
   hasSavedCertificateHtml,
+  isOutdatedOSTemplateError,
+  OS_TEMPLATE_VERSION,
   splitSavedOSDocumentHtml,
   waitForPrintImages,
 } from "./print-utils.ts"
@@ -32,11 +35,21 @@ test("stores and separates the service order from its certificate", () => {
     '<div class="os-a4-page">OS</div>',
     '<div class="certificado-a5-page">Certificado</div>',
   )
+  assert.ok(savedHtml.startsWith(`<!-- HD_OS_TEMPLATE_VERSION:${OS_TEMPLATE_VERSION} -->`))
   const sections = splitSavedOSDocumentHtml(savedHtml)
 
   assert.equal(sections.serviceOrderHtml, '<div class="os-a4-page">OS</div>')
   assert.equal(sections.certificateHtml, '<div class="certificado-a5-page">Certificado</div>')
   assert.equal(hasSavedCertificateHtml(savedHtml), true)
+})
+
+test("keeps the issued document version in sync with the server validation", () => {
+  const migration = readFileSync(new URL("../../supabase/migrations/20261214_040_os_template_version.sql", import.meta.url), "utf8")
+  assert.equal(migration.match(/template_version constant text := '([^']+)'/)?.[1], OS_TEMPLATE_VERSION)
+  const serverError = { details: migration.match(/detail = '([^']+)'/)?.[1] }
+  assert.equal(isOutdatedOSTemplateError(serverError), true)
+  assert.equal(isOutdatedOSTemplateError({ details: "another error" }), false)
+  assert.equal(isOutdatedOSTemplateError(null), false)
 })
 
 test("keeps saved service orders without a certificate printable", () => {
