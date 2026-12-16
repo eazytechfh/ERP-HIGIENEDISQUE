@@ -493,7 +493,7 @@ const handleSubmit = async (action: "salvar" | "contrato" | "servico") => {
       }
     } catch (error) {
       console.error("Falha ao excluir cliente", error)
-      alert("Falha ao excluir cliente. Verifique permissões/perfil e tente novamente.")
+      alert(error instanceof Error ? error.message : "Falha ao excluir cliente. Tente novamente.")
     }
   }
 
@@ -584,7 +584,7 @@ const handleSubmit = async (action: "salvar" | "contrato" | "servico") => {
       setClientes((prev) => prev.filter((c) => c.id !== cliente.id))
     } catch (error) {
       console.error("Falha ao excluir duplicata", error)
-      alert("Falha ao excluir. Verifique permissões e tente novamente.")
+      alert(error instanceof Error ? error.message : "Falha ao excluir cliente. Tente novamente.")
     } finally {
       setIsDeletingDuplicata(null)
     }

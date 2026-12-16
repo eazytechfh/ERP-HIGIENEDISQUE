@@ -417,10 +417,7 @@ export async function deleteClienteSupabase(clienteId: string): Promise<void> {
   await assertPermissionSupabase("clientes.delete", "Voce nao possui permissao para excluir clientes.")
 
   const supabase = getSupabaseBrowserClient()
-  const { error } = await supabase
-    .from("clientes")
-    .update({ deleted_at: new Date().toISOString() })
-    .eq("id", clienteId)
+  const { error } = await supabase.rpc("soft_delete_cliente", { p_cliente_id: clienteId })
 
   if (error) throw new Error((error as any).message || (error as any).code || JSON.stringify(error))
 
