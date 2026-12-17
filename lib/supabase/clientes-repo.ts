@@ -2,7 +2,9 @@
 
 import { safeAuditLogSupabase } from "@/lib/supabase/audit-log-repo"
 import { getSupabaseBrowserClient } from "@/lib/supabase/client"
-import { buildClienteIdentitySearchFilter, buildLocalAddressSearchFilter, rankClienteSearchResult } from "./clientes-search"
+import { buildClienteIdentitySearchFilter, buildLocalAddressSearchFilter } from "./clientes-search"
+import { compareClientesByName } from "@/lib/clientes-sort"
+import { clearClientesFirstPageCache } from "@/lib/clientes-list-cache"
 import { assertPermissionSupabase } from "@/lib/supabase/profiles-repo"
 import { mapClienteLocalFromDb, mapClienteLocalToDb, type ClienteLocalData } from "@/lib/cliente-local"
 
@@ -157,7 +159,8 @@ function mapClienteToDb(cliente: ClienteInput) {
 }
 
 // Colunas mínimas para seletores (Serviços, Histórico) — não inclui campos longos desnecessários
-export const CLIENTE_COLUMNS_SELETOR = "id,nome,nome_fantasia,telefone,email,cpf,cnpj,tipo_cliente"
+export const CLIENTE_COLUMNS_SELETOR = "id,nome,nome_fantasia,telefone,email,cpf,cnpj,tipo_cliente,created_at,updated_at"
+export const CLIENTE_COLUMNS_LISTA = "id,tipo_cliente,nome,nome_fantasia,telefone,email,status,cpf,cnpj,possui_contrato,data_inicio_contrato,data_fim_contrato,situacao_contrato,created_at,updated_at"
 
 // Colunas mínimas para verificação de duplicatas — só o que é comparado
 export const CLIENTE_COLUMNS_DUPLICATAS = "id,nome,telefone,email,cpf,cnpj"
@@ -166,6 +169,8 @@ export type ListClientesParams = {
   page?: number
   pageSize?: number
   search?: string
+  searchField?: "todos" | "nome" | "telefone" | "email" | "cpf_cnpj" | "endereco" | "contrato"
+  sort?: "nome_asc" | "created_desc" | "updated_desc" | "created_asc" | "updated_asc"
   status?: string
   nomeOnly?: boolean
   columns?: string
@@ -176,6 +181,71 @@ export type ListClientesResult = {
   count: number
 }
 
+export async function listClientesPaginaSupabase(
+  page: number,
+  status = "todos",
+  sort: NonNullable<ListClientesParams["sort"]> = "nome_asc",
+  columns = CLIENTE_COLUMNS_LISTA,
+): Promise<ClienteInput[]> {
+  let query = getSupabaseBrowserClient().from("clientes")
+    .select(columns)
+    .is("deleted_at", null)
+  if (status !== "todos") query = query.eq("status", status)
+  const from = (Math.max(1, page) - 1) * 20
+  const sortColumn = sort.startsWith("created_") ? "created_at" : sort.startsWith("updated_") ? "updated_at" : "nome"
+  const ascending = sort.endsWith("_asc")
+  const { data, error } = await query
+    .order(sortColumn, { ascending })
+    .order("id", { ascending })
+    .range(from, from + 19)
+  if (error) throw new Error(error.message || JSON.stringify(error))
+  return (data || []).map(mapDbToCliente)
+}
+
+export async function countClientesSupabase(status = "todos"): Promise<number> {
+  let query = getSupabaseBrowserClient().from("clientes")
+    .select("id", { count: "exact", head: true })
+    .is("deleted_at", null)
+  if (status !== "todos") query = query.eq("status", status)
+  const { count, error } = await query
+  if (error) throw new Error(error.message || JSON.stringify(error))
+  return count ?? 0
+}
+
+export async function listClientesCompletosSupabase(ids: string[]): Promise<ClienteInput[]> {
+  if (ids.length === 0) return []
+  const { data, error } = await getSupabaseBrowserClient().from("clientes")
+    .select("*,cliente_locais(*),cliente_contatos(*),cliente_arquivos(*)")
+    .in("id", ids)
+    .is("deleted_at", null)
+  if (error) throw new Error(error.message || JSON.stringify(error))
+  const byId = new Map((data || []).map((row: any) => [String(row.id), mapDbToCliente(row)]))
+  return ids.map((id) => byId.get(id)).filter((cliente): cliente is ClienteInput => Boolean(cliente))
+}
+
+export async function buscarClientesDocumentoSupabase(params: {
+  page: number
+  pageSize: number
+  search: string
+  sort: NonNullable<ListClientesParams["sort"]>
+  columns?: string
+}): Promise<{ data: ClienteInput[]; hasMore: boolean }> {
+  const term = params.search.trim().replace(/[%_]/g, "\\$&")
+  const sortColumn = params.sort.startsWith("created_") ? "created_at" : params.sort.startsWith("updated_") ? "updated_at" : "nome"
+  const ascending = params.sort.endsWith("_asc")
+  const from = (Math.max(1, params.page) - 1) * params.pageSize
+  const { data, error } = await getSupabaseBrowserClient().from("clientes")
+    .select(params.columns ?? CLIENTE_COLUMNS_SELETOR)
+    .is("deleted_at", null)
+    .or(`cpf.ilike.%${term}%,cnpj.ilike.%${term}%`)
+    .order(sortColumn, { ascending })
+    .order("id", { ascending })
+    .range(from, from + params.pageSize)
+  if (error) throw new Error(error.message || JSON.stringify(error))
+  const rows = data || []
+  return { data: rows.slice(0, params.pageSize).map(mapDbToCliente), hasMore: rows.length > params.pageSize }
+}
+
 export async function listClientesSupabase(params?: ListClientesParams): Promise<ListClientesResult> {
   const page = params?.page ?? 1
   const pageSize = params?.pageSize ?? 20
@@ -184,6 +254,9 @@ export async function listClientesSupabase(params?: ListClientesParams): Promise
   const supabase = getSupabaseBrowserClient()
   const selectColumns = params?.columns ?? "*"
   const search = params?.search?.trim() || ""
+  const sort = params?.sort ?? "nome_asc"
+  const sortColumn = sort.startsWith("created_") ? "created_at" : sort.startsWith("updated_") ? "updated_at" : "nome"
+  const sortAscending = sort.endsWith("_asc")
   const mapRows = (rows: unknown[]) => rows.map((row) => mapDbToCliente({
     ...(row as Record<string, unknown>),
     cliente_locais: [],
@@ -192,62 +265,105 @@ export async function listClientesSupabase(params?: ListClientesParams): Promise
   }))
 
   if (search) {
+    const searchField = params?.searchField ?? "todos"
+    if (["nome", "telefone", "email", "cpf_cnpj"].includes(searchField)) {
+      const escapedTerm = search.replace(/[%_]/g, "\\$&")
+      let query = supabase.from("clientes").select(selectColumns, { count: "exact" }).is("deleted_at", null)
+      if (searchField === "nome") query = query.or(`nome.ilike.%${escapedTerm}%,nome_fantasia.ilike.%${escapedTerm}%`)
+      if (searchField === "telefone") query = query.ilike("telefone", `%${escapedTerm}%`)
+      if (searchField === "email") query = query.ilike("email", `%${escapedTerm}%`)
+      if (searchField === "cpf_cnpj") query = query.or(`cpf.ilike.%${escapedTerm}%,cnpj.ilike.%${escapedTerm}%`)
+      if (params?.status && params.status !== "todos") query = query.eq("status", params.status)
+      const { data, error, count } = await query.order(sortColumn, { ascending: sortAscending }).order("id", { ascending: sortAscending }).range(from, to)
+      if (error) throw new Error(error.message || JSON.stringify(error))
+      return { data: mapRows(data || []), count: count ?? 0 }
+    }
+
     // Identidade vem antes de endereço. Isso impede que "paulo" encontre toda a
     // cidade de São Paulo antes de clientes cujo nome realmente contém Paulo.
-    let identityQuery = supabase
-      .from("clientes")
-      .select(selectColumns)
-      .is("deleted_at", null)
-      .or(buildClienteIdentitySearchFilter(search))
-      .limit(1000)
-    if (params?.status && params.status !== "todos") identityQuery = identityQuery.eq("status", params.status)
-
-    const { data: identityRows, error: identityError } = await identityQuery
-    if (identityError) throw new Error(identityError.message || JSON.stringify(identityError))
-    const identityMatches = mapRows(identityRows || []).sort((a, b) =>
-      rankClienteSearchResult(a, search) - rankClienteSearchResult(b, search) ||
-      a.nome.localeCompare(b.nome, "pt-BR", { sensitivity: "base" }),
-    )
-    if (identityMatches.length > 0) {
-      return { data: identityMatches.slice(from, to + 1), count: identityMatches.length }
+    if (searchField === "todos") {
+      let identityQuery = supabase.from("clientes").select(selectColumns, { count: "exact" })
+        .is("deleted_at", null).or(buildClienteIdentitySearchFilter(search))
+      if (params?.status && params.status !== "todos") identityQuery = identityQuery.eq("status", params.status)
+      const { data, error, count } = await identityQuery
+        .order(sortColumn, { ascending: sortAscending })
+        .order("id", { ascending: sortAscending })
+        .range(from, to)
+      if (error) throw new Error(error.message || JSON.stringify(error))
+      if (count) return { data: mapRows(data || []), count }
     }
 
     // Endereço e número de contrato são alternativas quando nenhum dado de
     // identidade corresponde ao termo informado.
     const escapedTerm = search.replace(/[%_]/g, "\\$&")
-    const [locaisResult, contratosResult] = await Promise.all([
-      supabase.from("cliente_locais").select("cliente_id").or(buildLocalAddressSearchFilter(search)).limit(1000),
-      supabase.from("contratos").select("cliente_id").is("deleted_at", null).ilike("numero", `%${escapedTerm}%`).limit(1000),
+    const { data: relatedPage, error: relatedError } = await supabase.rpc("search_clientes_por_vinculo", {
+      p_search: escapedTerm,
+      p_field: searchField,
+      p_status: params?.status || "todos",
+      p_sort: sort,
+      p_page: page,
+      p_page_size: pageSize,
+    })
+    if (!relatedError) {
+      const ids = (relatedPage || []).map((row: any) => String(row.cliente_id))
+      if (ids.length === 0) return { data: [], count: 0 }
+      const { data: rows, error } = await supabase.from("clientes").select(selectColumns)
+        .is("deleted_at", null).in("id", ids)
+      if (error) throw new Error(error.message || JSON.stringify(error))
+      const byId = new Map((rows || []).map((row: any) => [String(row.id), row]))
+      return {
+        data: mapRows(ids.map((id: string) => byId.get(id)).filter(Boolean)),
+        count: Number(relatedPage[0].total_count) || 0,
+      }
+    }
+    // Mantém a busca funcionando enquanto a migração ainda não foi aplicada.
+    if (relatedError.code !== "PGRST202" && relatedError.code !== "42883") {
+      throw new Error(relatedError.message || JSON.stringify(relatedError))
+    }
+
+    const fetchMatchingIds = async (table: "cliente_locais" | "contratos") => {
+      const ids: string[] = []
+      const batchSize = 500
+      for (let start = 0; ; start += batchSize) {
+        let query = supabase.from(table).select("id,cliente_id")
+        query = table === "cliente_locais"
+          ? query.or(buildLocalAddressSearchFilter(search))
+          : query.is("deleted_at", null).ilike("numero", `%${escapedTerm}%`)
+        const { data, error } = await query.order("id", { ascending: true }).range(start, start + batchSize - 1)
+        if (error) throw new Error(error.message || JSON.stringify(error))
+        ids.push(...(data || []).map((row: any) => String(row.cliente_id)).filter(Boolean))
+        if (!data || data.length < batchSize) return ids
+      }
+    }
+    const [localIds, contratoIds] = await Promise.all([
+      searchField === "contrato" ? Promise.resolve([]) : fetchMatchingIds("cliente_locais"),
+      searchField === "endereco" ? Promise.resolve([]) : fetchMatchingIds("contratos"),
     ])
-    if (locaisResult.error) throw new Error(locaisResult.error.message || JSON.stringify(locaisResult.error))
-    if (contratosResult.error) throw new Error(contratosResult.error.message || JSON.stringify(contratosResult.error))
-
-    const fallbackIds = [...new Set([
-      ...(locaisResult.data || []).map((row: any) => String(row.cliente_id)),
-      ...(contratosResult.data || []).map((row: any) => String(row.cliente_id)),
-    ].filter(Boolean))]
+    const fallbackIds = [...new Set([...localIds, ...contratoIds])]
     if (fallbackIds.length === 0) return { data: [], count: 0 }
-
-    let fallbackQuery = supabase
-      .from("clientes")
-      .select(selectColumns)
-      .is("deleted_at", null)
-      .in("id", fallbackIds)
-      .order("nome", { ascending: true })
-      .limit(1000)
-    if (params?.status && params.status !== "todos") fallbackQuery = fallbackQuery.eq("status", params.status)
-
-    const { data: fallbackRows, error: fallbackError } = await fallbackQuery
-    if (fallbackError) throw new Error(fallbackError.message || JSON.stringify(fallbackError))
-    const fallbackMatches = mapRows(fallbackRows || [])
-    return { data: fallbackMatches.slice(from, to + 1), count: fallbackMatches.length }
+    const fallbackRows: Record<string, any>[] = []
+    for (let start = 0; start < fallbackIds.length; start += 100) {
+      let query = supabase.from("clientes").select(selectColumns).is("deleted_at", null)
+        .in("id", fallbackIds.slice(start, start + 100))
+      if (params?.status && params.status !== "todos") query = query.eq("status", params.status)
+      const { data, error } = await query
+      if (error) throw new Error(error.message || JSON.stringify(error))
+      fallbackRows.push(...(data || []))
+    }
+    fallbackRows.sort((a, b) => {
+      if (sort === "nome_asc") return compareClientesByName({ nome: String(a.nome || "") }, { nome: String(b.nome || "") }) || String(a.id).localeCompare(String(b.id))
+      const comparison = String(a[sortColumn] || "").localeCompare(String(b[sortColumn] || ""))
+      return (sortAscending ? comparison : -comparison) || String(a.id).localeCompare(String(b.id))
+    })
+    return { data: mapRows(fallbackRows.slice(from, to + 1)), count: fallbackRows.length }
   }
 
   let query = supabase
     .from("clientes")
-    .select(selectColumns, { count: "estimated" })
+    .select(selectColumns, { count: "exact" })
     .is("deleted_at", null)
-    .order("nome", { ascending: true })
+    .order(sortColumn, { ascending: sortAscending })
+    .order("id", { ascending: sortAscending })
     .range(from, to)
   if (params?.status && params.status !== "todos") query = query.eq("status", params.status)
 
@@ -410,6 +526,7 @@ export async function upsertClienteSupabase(input: ClienteInput): Promise<Client
     },
   })
 
+  clearClientesFirstPageCache()
   return cliente
 }
 
@@ -420,6 +537,8 @@ export async function deleteClienteSupabase(clienteId: string): Promise<void> {
   const { error } = await supabase.rpc("soft_delete_cliente", { p_cliente_id: clienteId })
 
   if (error) throw new Error((error as any).message || (error as any).code || JSON.stringify(error))
+
+  clearClientesFirstPageCache()
 
   await safeAuditLogSupabase({
     action: "delete",

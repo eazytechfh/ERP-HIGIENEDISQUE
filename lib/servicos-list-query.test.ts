@@ -15,3 +15,30 @@ test('pesquisa antes de paginar e aplica todos os filtros no banco', () => {
   assert.ok(calls.some(([method, first, last]) => method === 'range' && first === 25 && last === 49))
   assert.ok(calls.some(([method, field]) => method === 'order' && field === 'id'))
 })
+
+test('pesquisa apenas no campo selecionado', () => {
+  const calls: unknown[][] = []
+  const query: any = {}
+  for (const method of ['select', 'is', 'or', 'eq', 'gte', 'lte', 'order', 'range']) {
+    query[method] = (...args: unknown[]) => { calls.push([method, ...args]); return query }
+  }
+  buildServicosListQuery({ from: () => query }, {
+    search: 'Zaragoza', searchField: 'cliente', status: 'todos', assinatura: 'todos',
+    inicio: '', fim: '', page: 1, pageSize: 25,
+  })
+  assert.deepEqual(calls.find(([method]) => method === 'or'), ['or', 'cliente.ilike."%Zaragoza%"'])
+})
+
+test('ordena por atualização antes de paginar', () => {
+  const calls: unknown[][] = []
+  const query: any = {}
+  for (const method of ['select', 'is', 'or', 'eq', 'gte', 'lte', 'order', 'range']) {
+    query[method] = (...args: unknown[]) => { calls.push([method, ...args]); return query }
+  }
+  buildServicosListQuery({ from: () => query }, {
+    search: '', sort: 'updated_desc', status: 'todos', assinatura: 'todos',
+    inicio: '', fim: '', page: 2, pageSize: 25,
+  })
+  assert.deepEqual(calls.filter(([method]) => method === 'order')[0], ['order', 'updated_at', { ascending: false }])
+  assert.deepEqual(calls.at(-1), ['range', 25, 49])
+})

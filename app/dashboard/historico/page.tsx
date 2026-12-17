@@ -4,6 +4,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import { ErpHeader } from "@/components/erp-header"
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card"
 import { Input } from "@/components/ui/input"
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog"
@@ -13,12 +14,15 @@ import { Alert, AlertDescription } from "@/components/ui/alert"
 import { Search, CheckCircle2, Clock, XCircle, Bell, Calendar, FileText, Eye, Paperclip, ChevronLeft, ChevronRight, Trash2, Upload, Loader2, AlertCircle } from "lucide-react"
 import { useAccess } from "@/components/access-provider"
 import { toIsoDate } from "@/lib/flow-store"
-import { CLIENTE_COLUMNS_SELETOR, listClientesSupabase } from "@/lib/supabase/clientes-repo"
+import { compareClientesByName } from "@/lib/clientes-sort"
+import { buscarClientesDocumentoSupabase, CLIENTE_COLUMNS_SELETOR, countClientesSupabase, listClientesPaginaSupabase, listClientesSupabase } from "@/lib/supabase/clientes-repo"
+import { readClientesFirstPageCache, writeClientesFirstPageCache } from "@/lib/clientes-list-cache"
 import { mapClienteToServicoView } from "@/lib/supabase/clientes-view"
 import {
   attachOrReplaceOSAssinadaServicoSupabase,
+  getServicoDocumentoHtmlSupabase,
   getOSAssinadaArquivoUrl,
-  listServicosSupabase,
+  listServicosHistoricoSupabase,
   OS_ASSINADA_ALLOWED_MIME_TYPES,
   removeOSAssinadaServicoSupabase,
   type ServicoSupabaseItem,
@@ -37,6 +41,8 @@ type ClienteResumo = {
 
 type ServicoHistorico = {
   id: string
+  createdAt: string
+  updatedAt: string
   osNumber: string
   clienteId: string
   nome: string
@@ -67,6 +73,8 @@ const statusMap: Record<string, ServicoHistorico["status"]> = {
 const PAGE_SIZE = 20
 
 type ListaClientesModo = "com_servicos" | "todos"
+type HistoricoSearchField = "todos" | "nome" | "telefone" | "email" | "cpf_cnpj" | "endereco" | "contrato" | "os_number" | "servico" | "tecnico" | "local"
+type HistoricoSort = "created_desc" | "updated_desc" | "created_asc" | "updated_asc" | "data_desc" | "data_asc" | "nome_asc"
 
 function normalizeSearch(value: string): string {
   return value
@@ -77,71 +85,132 @@ function normalizeSearch(value: string): string {
 }
 
 export default function HistoricoPage() {
-  const { can } = useAccess()
+  const { can, profile } = useAccess()
   const [listaClientesModo, setListaClientesModo] = useState<ListaClientesModo>("com_servicos")
   const [searchTerm, setSearchTerm] = useState("")
+  const [searchField, setSearchField] = useState<HistoricoSearchField>("todos")
+  const [sortOrder, setSortOrder] = useState<HistoricoSort>("created_desc")
   const [selectedCliente, setSelectedCliente] = useState<ClienteResumo | null>(null)
   const [clientes, setClientes] = useState<ClienteResumo[]>([])
   const [totalCount, setTotalCount] = useState(0)
+  const [clientesCountKnown, setClientesCountKnown] = useState(false)
+  const [clientesCountUnavailable, setClientesCountUnavailable] = useState(false)
+  const [clientesHasMore, setClientesHasMore] = useState(false)
   const [currentPage, setCurrentPage] = useState(1)
   const [isLoadingClientes, setIsLoadingClientes] = useState(false)
   const [isLoadingServicos, setIsLoadingServicos] = useState(true)
   const [servicos, setServicos] = useState<ServicoHistorico[]>([])
   const [selectedServico, setSelectedServico] = useState<ServicoHistorico | null>(null)
   const [showOSDialog, setShowOSDialog] = useState(false)
+  const [isLoadingDocumento, setIsLoadingDocumento] = useState(false)
+  const [documentoError, setDocumentoError] = useState(false)
   const [servicoParaExcluirAnexo, setServicoParaExcluirAnexo] = useState<ServicoHistorico | null>(null)
   const [isDeletingAnexo, setIsDeletingAnexo] = useState(false)
   const [uploadingServicoId, setUploadingServicoId] = useState<string | null>(null)
   const [feedback, setFeedback] = useState<{ type: "success" | "error"; message: string } | null>(null)
 
   const clientesRequestIdRef = useRef(0)
+  const documentoRequestIdRef = useRef(0)
   const fileInputRef = useRef<HTMLInputElement>(null)
   const uploadTargetServicoRef = useRef<ServicoHistorico | null>(null)
 
   const canExcluirAnexo = can("servicos.edit") && (can("servicos.generate_os") || can("servicos.delete"))
   const canAnexarOuSubstituir = can("servicos.edit") && can("servicos.generate_os")
 
-  const loadClientes = useCallback(async (page: number, search: string) => {
+  const loadClientes = useCallback(async (page: number, search: string, field: HistoricoSearchField, sort: HistoricoSort) => {
     const requestId = ++clientesRequestIdRef.current
-    setIsLoadingClientes(true)
+    const isCachedFirstPage = page === 1 && !search.trim() && field === "todos" && sort === "created_desc" && Boolean(profile?.userId)
+    const cached = isCachedFirstPage ? readClientesFirstPageCache(profile!.userId, "created_desc") : null
+    const mapRows = (rows: Awaited<ReturnType<typeof listClientesPaginaSupabase>>) => rows.map((c) => {
+      const view = mapClienteToServicoView(c)
+      return { id: view.id, nome: view.nome, telefone: view.telefone, email: view.email, empresa: view.empresa, cpfCnpj: view.cpfCnpj }
+    })
+    if (cached) {
+      setClientes(mapRows(cached.rows))
+      if (typeof cached.count === "number") {
+        setTotalCount(cached.count)
+        setClientesCountKnown(true)
+      }
+    }
+    if (page === 1 && !search.trim() && typeof cached?.count !== "number") {
+      setTotalCount(0)
+      setClientesCountKnown(false)
+    }
+    setIsLoadingClientes(!cached)
+    setClientesCountUnavailable(false)
     try {
-      const result = await listClientesSupabase({ page, pageSize: PAGE_SIZE, search: search || undefined, columns: CLIENTE_COLUMNS_SELETOR })
-      if (requestId !== clientesRequestIdRef.current) return
-      setClientes(
-        result.data.map((c) => {
-          const view = mapClienteToServicoView(c)
-          return { id: view.id, nome: view.nome, telefone: view.telefone, email: view.email, empresa: view.empresa, cpfCnpj: view.cpfCnpj }
+      if (search.trim() && field === "cpf_cnpj") {
+        const result = await buscarClientesDocumentoSupabase({
+          page, pageSize: PAGE_SIZE, search,
+          sort: sort as "nome_asc" | "created_desc" | "updated_desc" | "created_asc" | "updated_asc",
+          columns: CLIENTE_COLUMNS_SELETOR,
         })
-      )
+        if (requestId !== clientesRequestIdRef.current) return
+        setClientes(mapRows(result.data))
+        setClientesHasMore(result.hasMore)
+        setClientesCountKnown(false)
+        return
+      }
+      if (!search.trim()) {
+        const rows = await listClientesPaginaSupabase(page, "todos", sort as "nome_asc" | "created_desc" | "updated_desc" | "created_asc" | "updated_asc", CLIENTE_COLUMNS_SELETOR)
+        if (requestId !== clientesRequestIdRef.current) return
+        setClientes(mapRows(rows))
+        setIsLoadingClientes(false)
+        if (isCachedFirstPage) writeClientesFirstPageCache(profile!.userId, { rows, count: cached?.count ?? null, savedAt: Date.now() }, "created_desc")
+        if (page === 1) {
+          try {
+            const count = await countClientesSupabase()
+            if (requestId !== clientesRequestIdRef.current) return
+            setTotalCount(count)
+            setClientesCountKnown(true)
+            if (isCachedFirstPage) writeClientesFirstPageCache(profile!.userId, { rows, count, savedAt: Date.now() }, "created_desc")
+          } catch (countError) {
+            console.error("Falha ao atualizar contagem de clientes no histórico", countError)
+            if (requestId === clientesRequestIdRef.current) setClientesCountUnavailable(true)
+          }
+        }
+        return
+      }
+      const result = await listClientesSupabase({ page, pageSize: PAGE_SIZE, search: search || undefined, searchField: field as "todos" | "nome" | "telefone" | "email" | "cpf_cnpj" | "endereco" | "contrato", sort: sort as "nome_asc" | "created_desc" | "updated_desc" | "created_asc" | "updated_asc", columns: CLIENTE_COLUMNS_SELETOR })
+      if (requestId !== clientesRequestIdRef.current) return
+      setClientes(mapRows(result.data))
       setTotalCount(result.count)
+      setClientesCountKnown(true)
+      setClientesHasMore(false)
     } catch (error) {
       if (requestId !== clientesRequestIdRef.current) return
       console.error("Falha ao carregar clientes no historico", error)
-      setClientes([])
-      setTotalCount(0)
+      if (!cached) {
+        setClientes([])
+        setTotalCount(0)
+        setClientesCountKnown(false)
+        setClientesHasMore(false)
+      }
     } finally {
       if (requestId === clientesRequestIdRef.current) setIsLoadingClientes(false)
     }
-  }, [])
+  }, [profile?.userId])
 
   // Busca paginada no cadastro completo de clientes.
   useEffect(() => {
-    if (listaClientesModo !== "todos") return
+    if (listaClientesModo !== "todos" || !profile?.userId) return
     const timer = setTimeout(() => {
-      loadClientes(currentPage, searchTerm)
+      loadClientes(currentPage, searchTerm, searchField, sortOrder)
     }, searchTerm ? 600 : 0)
     return () => clearTimeout(timer)
-  }, [currentPage, listaClientesModo, loadClientes, searchTerm])
+  }, [currentPage, listaClientesModo, loadClientes, searchTerm, searchField, sortOrder, profile?.userId])
 
-  // Carrega serviços uma vez
+  // Carrega todos os serviços sem o HTML pesado das OS.
   useEffect(() => {
     let mounted = true
-    listServicosSupabase()
+    listServicosHistoricoSupabase()
       .then((rows) => {
         if (!mounted) return
         setServicos(
           rows.map((s) => ({
             id: s.id,
+            createdAt: s.createdAt,
+            updatedAt: s.updatedAt,
             osNumber: s.osNumber,
             clienteId: s.clienteId,
             nome: s.servico,
@@ -163,7 +232,10 @@ export default function HistoricoPage() {
           }))
         )
       })
-      .catch((err) => console.error("Falha ao carregar servicos no historico", err))
+      .catch((err) => {
+        console.error("Falha ao carregar servicos no historico", err)
+        if (mounted) setFeedback({ type: "error", message: "Não foi possível carregar o histórico de serviços." })
+      })
       .finally(() => {
         if (mounted) setIsLoadingServicos(false)
       })
@@ -192,21 +264,42 @@ export default function HistoricoPage() {
         cpfCnpj: "",
       })
     }
-    return Array.from(unicos.values()).sort((a, b) =>
-      a.nome.localeCompare(b.nome, "pt-BR", { sensitivity: "base" }),
-    )
+    return Array.from(unicos.values()).sort(compareClientesByName)
   }, [servicos])
 
   const clientesComServicosFiltrados = useMemo(() => {
     const termo = normalizeSearch(searchTerm)
     if (!termo) return clientesComServicos
-    return clientesComServicos.filter((cliente) => normalizeSearch(cliente.nome).includes(termo))
-  }, [clientesComServicos, searchTerm])
+    const matches = new Set(servicos.filter((servico) => {
+      const campos = searchField === "todos"
+        ? [servico.cliente, servico.osNumber, servico.nome, servico.tecnico, servico.local]
+        : [searchField === "nome" ? servico.cliente : searchField === "os_number" ? servico.osNumber : searchField === "servico" ? servico.nome : searchField === "tecnico" ? servico.tecnico : servico.local]
+      return campos.some((campo) => normalizeSearch(campo).includes(termo))
+    }).map((servico) => servico.clienteId))
+    return clientesComServicos.filter((cliente) => matches.has(cliente.id))
+  }, [clientesComServicos, searchTerm, searchField, servicos])
+
+  const clientesComServicosOrdenados = useMemo(() => {
+    if (sortOrder === "nome_asc") return [...clientesComServicosFiltrados].sort(compareClientesByName)
+    const column = sortOrder.startsWith("created_") ? "createdAt" : sortOrder.startsWith("updated_") ? "updatedAt" : "data"
+    const ascending = sortOrder.endsWith("_asc")
+    const keys = new Map<string, string>()
+    for (const servico of servicos) {
+      if (!servico.clienteId) continue
+      const value = servico[column]
+      const current = keys.get(servico.clienteId)
+      if (!current || (ascending ? value < current : value > current)) keys.set(servico.clienteId, value)
+    }
+    return [...clientesComServicosFiltrados].sort((a, b) => {
+      const comparison = (keys.get(a.id) || "").localeCompare(keys.get(b.id) || "")
+      return (ascending ? comparison : -comparison) || compareClientesByName(a, b)
+    })
+  }, [clientesComServicosFiltrados, servicos, sortOrder])
 
   const clientesComServicosPaginados = useMemo(() => {
     const inicio = (currentPage - 1) * PAGE_SIZE
-    return clientesComServicosFiltrados.slice(inicio, inicio + PAGE_SIZE)
-  }, [clientesComServicosFiltrados, currentPage])
+    return clientesComServicosOrdenados.slice(inicio, inicio + PAGE_SIZE)
+  }, [clientesComServicosOrdenados, currentPage])
 
   const clientesVisiveis = listaClientesModo === "com_servicos" ? clientesComServicosPaginados : clientes
   const totalClientesVisiveis = listaClientesModo === "com_servicos" ? clientesComServicosFiltrados.length : totalCount
@@ -229,6 +322,7 @@ export default function HistoricoPage() {
   const servicosProgramados = clienteServicos.filter((s) => s.status === "Programado" || s.status === "Em execucao").length
   const servicosCancelados = clienteServicos.filter((s) => s.status === "Cancelado").length
   const totalPages = Math.ceil(totalClientesVisiveis / PAGE_SIZE)
+  const documentoSearchSemContagem = listaClientesModo === "todos" && searchField === "cpf_cnpj" && Boolean(searchTerm.trim())
 
   const getStatusColor = (status: string) => {
     switch (status) {
@@ -262,9 +356,23 @@ export default function HistoricoPage() {
   const buildOSDocumentHtml = (contentHtml: string, osNumberValue: string) =>
     buildPrintDocument(contentHtml, osNumberValue)
 
-  const handleVerOS = (servico: ServicoHistorico) => {
+  const handleVerOS = async (servico: ServicoHistorico) => {
+    const requestId = ++documentoRequestIdRef.current
     setSelectedServico(servico)
     setShowOSDialog(true)
+    setDocumentoError(false)
+    setIsLoadingDocumento(true)
+    try {
+      const osDocumentoHtml = await getServicoDocumentoHtmlSupabase(servico.id)
+      if (requestId !== documentoRequestIdRef.current) return
+      setSelectedServico((current) => current?.id === servico.id ? { ...current, osDocumentoHtml } : current)
+    } catch (error) {
+      if (requestId !== documentoRequestIdRef.current) return
+      console.error("Falha ao carregar documento da OS", error)
+      setDocumentoError(true)
+    } finally {
+      if (requestId === documentoRequestIdRef.current) setIsLoadingDocumento(false)
+    }
   }
 
   const handleImprimirOS = () => {
@@ -434,9 +542,10 @@ export default function HistoricoPage() {
               <CardDescription>
                 {listaClientesModo === "com_servicos"
                   ? `${totalClientesVisiveis.toLocaleString("pt-BR")} cliente(s) com serviço`
-                  : totalCount > 0
+                  : documentoSearchSemContagem ? "Resultados de CPF ou CNPJ"
+                  : clientesCountKnown
                     ? `${totalCount.toLocaleString("pt-BR")} clientes cadastrados`
-                    : "Busque e selecione um cliente"}
+                    : clientesCountUnavailable ? "Total de clientes indisponível" : "Contando clientes..."}
               </CardDescription>
             </CardHeader>
             <CardContent>
@@ -445,6 +554,8 @@ export default function HistoricoPage() {
                 onValueChange={(value) => {
                   setListaClientesModo(value as ListaClientesModo)
                   setSearchTerm("")
+                  setSearchField("todos")
+                  setSortOrder("created_desc")
                   setCurrentPage(1)
                 }}
                 className="mb-3"
@@ -456,11 +567,58 @@ export default function HistoricoPage() {
                   <TabsTrigger value="todos">Todos</TabsTrigger>
                 </TabsList>
               </Tabs>
+              <div className="mb-3 grid grid-cols-1 gap-2 sm:grid-cols-2">
+                <div>
+                  <label className="mb-1 block text-xs text-muted-foreground">Pesquisar por</label>
+                  <Select value={searchField} onValueChange={(value) => { setSearchField(value as HistoricoSearchField); setCurrentPage(1) }}>
+                    <SelectTrigger><SelectValue /></SelectTrigger>
+                    <SelectContent>
+                      <SelectItem value="todos">Todos</SelectItem>
+                      <SelectItem value="nome">Cliente</SelectItem>
+                      {listaClientesModo === "com_servicos" ? (
+                        <>
+                          <SelectItem value="os_number">Número da OS</SelectItem>
+                          <SelectItem value="servico">Serviço</SelectItem>
+                          <SelectItem value="tecnico">Técnico</SelectItem>
+                          <SelectItem value="local">Local</SelectItem>
+                        </>
+                      ) : (
+                        <>
+                          <SelectItem value="telefone">Telefone</SelectItem>
+                          <SelectItem value="email">E-mail</SelectItem>
+                          <SelectItem value="cpf_cnpj">CPF ou CNPJ</SelectItem>
+                          <SelectItem value="endereco">Endereço</SelectItem>
+                          <SelectItem value="contrato">Número do contrato</SelectItem>
+                        </>
+                      )}
+                    </SelectContent>
+                  </Select>
+                </div>
+                <div>
+                  <label className="mb-1 block text-xs text-muted-foreground">Ordenar por</label>
+                  <Select value={sortOrder} onValueChange={(value) => { setSortOrder(value as HistoricoSort); setCurrentPage(1) }}>
+                    <SelectTrigger><SelectValue /></SelectTrigger>
+                    <SelectContent>
+                      <SelectItem value="created_desc">Adicionados recentemente</SelectItem>
+                      <SelectItem value="updated_desc">Atualizados recentemente</SelectItem>
+                      <SelectItem value="created_asc">Adicionados há mais tempo</SelectItem>
+                      <SelectItem value="updated_asc">Atualizados há mais tempo</SelectItem>
+                      {listaClientesModo === "com_servicos" ? (
+                        <>
+                          <SelectItem value="data_desc">Serviço mais recente</SelectItem>
+                          <SelectItem value="data_asc">Serviço mais antigo</SelectItem>
+                        </>
+                      ) : null}
+                      <SelectItem value="nome_asc">Nome: A a Z</SelectItem>
+                    </SelectContent>
+                  </Select>
+                </div>
+              </div>
               <div className="mb-3">
                 <div className="relative">
                   <Search className="absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground" />
                   <Input
-                    placeholder={listaClientesModo === "com_servicos" ? "Buscar cliente com serviço..." : "Nome, telefone, CPF ou CNPJ..."}
+                    placeholder="Digite o termo para pesquisar..."
                     value={searchTerm}
                     onChange={(e) => {
                       setSearchTerm(e.target.value)
@@ -505,7 +663,7 @@ export default function HistoricoPage() {
               </div>
 
               {/* Paginação */}
-              {totalPages > 1 && (
+              {(documentoSearchSemContagem ? currentPage > 1 || clientesHasMore : totalPages > 1) && (
                 <div className="mt-3 flex items-center justify-between border-t pt-3">
                   <Button
                     variant="ghost"
@@ -518,13 +676,13 @@ export default function HistoricoPage() {
                     Ant.
                   </Button>
                   <span className="text-xs text-muted-foreground">
-                    {currentPage}/{totalPages}
+                    {documentoSearchSemContagem ? `Página ${currentPage}` : `${currentPage}/${totalPages}`}
                   </span>
                   <Button
                     variant="ghost"
                     size="sm"
-                    onClick={() => setCurrentPage((p) => Math.min(totalPages, p + 1))}
-                    disabled={currentPage >= totalPages || carregandoLista}
+                    onClick={() => setCurrentPage((p) => documentoSearchSemContagem ? p + 1 : Math.min(totalPages, p + 1))}
+                    disabled={(documentoSearchSemContagem ? !clientesHasMore : currentPage >= totalPages) || carregandoLista}
                     className="gap-1 px-2"
                   >
                     Próx.
@@ -614,7 +772,7 @@ export default function HistoricoPage() {
                             )}
                             <p className="mb-3 text-sm text-muted-foreground">{servico.observacao}</p>
                             <div className="flex flex-wrap gap-2">
-                              <Button variant="outline" size="sm" onClick={() => handleVerOS(servico)}>
+                              <Button variant="outline" size="sm" onClick={() => void handleVerOS(servico)}>
                                 <Eye className="mr-2 h-4 w-4" />
                                 Ver OS
                               </Button>
@@ -728,7 +886,11 @@ export default function HistoricoPage() {
                     <p><span className="text-muted-foreground">OS assinada:</span> {selectedServico.osAssinada ? (selectedServico.osAssinadaNome || "Arquivo anexado") : "Nao"}</p>
                   </CardContent>
                 </Card>
-                {selectedServico.osDocumentoHtml ? (
+                {isLoadingDocumento ? (
+                  <p className="text-xs text-muted-foreground">Carregando documento da OS...</p>
+                ) : documentoError ? (
+                  <p className="text-xs text-destructive">Não foi possível carregar o documento da OS.</p>
+                ) : selectedServico.osDocumentoHtml ? (
                   <div className="overflow-hidden rounded-lg border">
                     <iframe
                       title={`preview-${selectedServico.osNumber}`}

@@ -122,6 +122,17 @@ export async function listContratosSupabase(
   return (data || []).map(mapDbToContrato)
 }
 
+export async function listContratosResumoClientesSupabase(clienteIds: string[]): Promise<ContratoSupabaseItem[]> {
+  if (clienteIds.length === 0) return []
+  const { data, error } = await getSupabaseBrowserClient().from("contratos")
+    .select("id,cliente_id,numero,status,data_inicio,data_termino")
+    .is("deleted_at", null)
+    .in("cliente_id", clienteIds)
+    .order("created_at", { ascending: false })
+  if (error) throw new Error(error.message || JSON.stringify(error))
+  return (data || []).map(mapDbToContrato)
+}
+
 export async function getContratoSupabase(id: string): Promise<ContratoSupabaseItem> {
   const supabase = getSupabaseBrowserClient()
   const { data, error } = await supabase

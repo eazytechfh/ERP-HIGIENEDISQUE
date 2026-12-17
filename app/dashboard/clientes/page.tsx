@@ -23,8 +23,9 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import { useRouter } from "next/navigation"
 import { ensureFlowStoreInitialized, loadFlowContratos, saveFlowContratos, setFlowClientes } from "@/lib/flow-store"
 import { isApiMode } from "@/lib/runtime-config"
-import { CLIENTE_COLUMNS_DUPLICATAS, deleteClienteSupabase, getClienteSupabase, listClientesSupabase, upsertClienteSupabase, type ClienteInput } from "@/lib/supabase/clientes-repo"
-import { listContratosSupabase, type ContratoSupabaseItem } from "@/lib/supabase/contratos-repo"
+import { CLIENTE_COLUMNS_DUPLICATAS, countClientesSupabase, deleteClienteSupabase, getClienteSupabase, listClientesCompletosSupabase, listClientesPaginaSupabase, listClientesSupabase, upsertClienteSupabase, type ClienteInput } from "@/lib/supabase/clientes-repo"
+import { readClientesFirstPageCache, writeClientesFirstPageCache } from "@/lib/clientes-list-cache"
+import { listContratosResumoClientesSupabase, type ContratoSupabaseItem } from "@/lib/supabase/contratos-repo"
 import { getSupabaseBrowserClient } from "@/lib/supabase/client"
 import { clienteMatchesSearch } from "@/lib/supabase/clientes-search"
 import { useAccess } from "@/components/access-provider"
@@ -168,7 +169,7 @@ type GrupoDuplicata = {
 
 export default function ClientesPage() {
   const router = useRouter()
-  const { can } = useAccess()
+  const { can, profile } = useAccess()
   const [activeTab, setActiveTab] = useState<"consultar" | "cadastrar" | "duplicatas">("consultar")
   const [searchTerm, setSearchTerm] = useState("")
   const [contractFilter, setContractFilter] = useState<FiltroContrato>("todos")
@@ -190,11 +191,15 @@ export default function ClientesPage() {
   const [currentPage, setCurrentPage] = useState(1)
   const [totalCount, setTotalCount] = useState(0)
   const [isLoadingPage, setIsLoadingPage] = useState(false)
+  const [isRefreshingFirstPage, setIsRefreshingFirstPage] = useState(false)
+  const [countKnown, setCountKnown] = useState(false)
+  const [countUnavailable, setCountUnavailable] = useState(false)
+  const [isExportingCsv, setIsExportingCsv] = useState(false)
   const [appliedSearchTerm, setAppliedSearchTerm] = useState("")
   const PAGE_SIZE = 20
   const apiMode = isApiMode()
-  const clienteIdsConsultaContratos = useMemo(
-    () => clientes.map((cliente) => String(cliente.id)).filter(Boolean),
+  const clienteIdsConsultaContratosKey = useMemo(
+    () => clientes.map((cliente) => String(cliente.id)).filter(Boolean).join(","),
     [clientes],
   )
 
@@ -204,13 +209,51 @@ export default function ClientesPage() {
   const [isDeletingDuplicata, setIsDeletingDuplicata] = useState<string | null>(null)
   const [duplicatasVerificadas, setDuplicatasVerificadas] = useState(false)
 
-  const loadClientes = useCallback(async (page: number, search: string, status: string) => {
+  const loadClientes = useCallback(async (page: number, search: string, status: string, userId: string) => {
     if (!apiMode) return
     const requestId = ++clientesRequestIdRef.current
     const normalizedSearch = search.trim()
-    setIsLoadingPage(true)
+    const isFirstPage = page === 1 && !normalizedSearch && status === "todos"
+    const cached = isFirstPage ? readClientesFirstPageCache(userId) : null
+    if (page === 1 && !normalizedSearch && typeof cached?.count !== "number") {
+      setTotalCount(0)
+      setCountKnown(false)
+    }
+    if (cached) {
+      setClientes(cached.rows as Cliente[])
+      if (typeof cached.count === "number") {
+        setTotalCount(cached.count)
+        setCountKnown(true)
+      }
+      setClientesLoaded(true)
+      setAppliedSearchTerm("")
+    }
+    setIsLoadingPage(!cached)
+    setIsRefreshingFirstPage(Boolean(cached))
+    setCountUnavailable(false)
     setLoadError("")
     try {
+      if (!normalizedSearch) {
+        const rows = await listClientesPaginaSupabase(page, status)
+        if (requestId !== clientesRequestIdRef.current) return
+        setClientes(rows as Cliente[])
+        setClientesLoaded(true)
+        setAppliedSearchTerm("")
+        setIsLoadingPage(false)
+        if (isFirstPage) writeClientesFirstPageCache(userId, { rows, count: cached?.count ?? null, savedAt: Date.now() })
+        if (page !== 1) return
+        try {
+          const count = await countClientesSupabase(status)
+          if (requestId !== clientesRequestIdRef.current) return
+          setTotalCount(count)
+          setCountKnown(true)
+          if (isFirstPage) writeClientesFirstPageCache(userId, { rows, count, savedAt: Date.now() })
+        } catch (countError) {
+          console.error("Falha ao atualizar contagem de clientes", countError)
+          if (requestId === clientesRequestIdRef.current) setCountUnavailable(true)
+        }
+        return
+      }
       const clientesResult = await listClientesSupabase({
         page,
         pageSize: PAGE_SIZE,
@@ -220,17 +263,24 @@ export default function ClientesPage() {
       if (requestId !== clientesRequestIdRef.current) return
       setClientes(clientesResult.data as Cliente[])
       setTotalCount(clientesResult.count)
+      setCountKnown(true)
       setAppliedSearchTerm(normalizedSearch)
     } catch (error) {
       if (requestId !== clientesRequestIdRef.current) return
       console.error("Falha ao carregar clientes no Supabase", error)
-      setClientes([])
-      setTotalCount(0)
-      setAppliedSearchTerm(normalizedSearch)
-      setLoadError("Não foi possível concluir a busca de clientes. Tente novamente.")
+      if (!cached) {
+        setClientes([])
+        setTotalCount(0)
+        setCountKnown(false)
+        setAppliedSearchTerm(normalizedSearch)
+        setLoadError("Não foi possível concluir a busca de clientes. Tente novamente.")
+      } else {
+        setLoadError("Não foi possível atualizar os clientes. Exibindo a última lista salva nesta sessão.")
+      }
     } finally {
       if (requestId === clientesRequestIdRef.current) {
         setIsLoadingPage(false)
+        setIsRefreshingFirstPage(false)
         setClientesLoaded(true)
       }
     }
@@ -238,19 +288,19 @@ export default function ClientesPage() {
 
   useEffect(() => {
     if (!apiMode) return
-    if (clienteIdsConsultaContratos.length === 0) {
+    if (!clienteIdsConsultaContratosKey) {
       setContratosSupabase([])
       return
     }
     let mounted = true
-    listContratosSupabase({ clienteIds: clienteIdsConsultaContratos })
+    listContratosResumoClientesSupabase(clienteIdsConsultaContratosKey.split(","))
       .then((contratos) => { if (mounted) setContratosSupabase(contratos) })
       .catch((error) => {
         console.error("Falha ao carregar contratos dos clientes", error)
         if (mounted) setContratosSupabase([])
     })
     return () => { mounted = false }
-  }, [apiMode, clienteIdsConsultaContratos])
+  }, [apiMode, clienteIdsConsultaContratosKey])
 
   // Carga inicial (modo local)
   useEffect(() => {
@@ -263,25 +313,15 @@ export default function ClientesPage() {
     setClientesLoaded(true)
   }, [apiMode])
 
-  // Carga paginada com debounce na busca
+  // Carga paginada com debounce na busca; a primeira página usa cache da sessão.
   useEffect(() => {
-    if (!apiMode) return
+    if (!apiMode || !profile?.userId) return
     const timer = setTimeout(() => {
-      setCurrentPage(1)
-      loadClientes(1, searchTerm, statusFilter)
+      loadClientes(currentPage, searchTerm, statusFilter, profile.userId)
     }, searchTerm ? 350 : 0)
     return () => clearTimeout(timer)
-  }, [searchTerm, statusFilter, apiMode])
+  }, [searchTerm, statusFilter, currentPage, apiMode, profile?.userId, loadClientes])
 
-  const searchTermRef = useRef(searchTerm)
-  const statusFilterRef = useRef(statusFilter)
-  useEffect(() => { searchTermRef.current = searchTerm }, [searchTerm])
-  useEffect(() => { statusFilterRef.current = statusFilter }, [statusFilter])
-
-  useEffect(() => {
-    if (!apiMode || !clientesLoaded) return
-    loadClientes(currentPage, searchTermRef.current, statusFilterRef.current)
-  }, [currentPage])
 
   useEffect(() => {
     if (!clientesLoaded || apiMode) return
@@ -437,6 +477,10 @@ const handleSubmit = async (action: "salvar" | "contrato" | "servico") => {
 
     if (action === "salvar") {
       setActiveTab("consultar")
+      if (apiMode && profile?.userId) {
+        if (currentPage === 1) void loadClientes(1, searchTerm, statusFilter, profile.userId)
+        else setCurrentPage(1)
+      }
     } else if (action === "contrato") {
       router.push(`/dashboard/clientes/contratos?clienteId=${clienteId}`)
     } else if (action === "servico") {
@@ -480,6 +524,10 @@ const handleSubmit = async (action: "salvar" | "contrato" | "servico") => {
       }
 
       setClientes((prev) => prev.filter((c) => c.id !== cliente.id))
+      if (apiMode && profile?.userId) {
+        if (currentPage === 1) void loadClientes(1, searchTerm, statusFilter, profile.userId)
+        else setCurrentPage(1)
+      }
 
       if (!apiMode) {
         const contratosFiltrados = loadFlowContratos().filter((contrato) => contrato.clienteId !== String(cliente.id))
@@ -714,11 +762,17 @@ const handleSubmit = async (action: "salvar" | "contrato" | "servico") => {
     return '"' + escaped + '"'
   }
 
-  const exportarClientesCsv = () => {
+  const exportarClientesCsv = async () => {
     if (filteredClientes.length === 0) {
       alert("Não há clientes para exportar com os filtros atuais.")
       return
     }
+
+    setIsExportingCsv(true)
+    try {
+      const sourceClientes = apiMode
+        ? await listClientesCompletosSupabase(filteredClientes.map((cliente) => String(cliente.id))) as Cliente[]
+        : filteredClientes
 
     const header = [
       "id",
@@ -758,7 +812,7 @@ const handleSubmit = async (action: "salvar" | "contrato" | "servico") => {
       "qtdArquivos",
     ]
 
-    const rows = filteredClientes.map((cliente) => {
+    const rows = sourceClientes.map((cliente) => {
       const situacaoCalculada = getSituacaoCliente(cliente)
       const values = [
         cliente.id,
@@ -811,6 +865,12 @@ const handleSubmit = async (action: "salvar" | "contrato" | "servico") => {
     link.click()
     link.remove()
     URL.revokeObjectURL(url)
+    } catch (error) {
+      console.error("Falha ao exportar clientes", error)
+      alert("Não foi possível exportar os clientes. Tente novamente.")
+    } finally {
+      setIsExportingCsv(false)
+    }
   }
 
   const filteredClientes = useMemo(() => clientes.filter((cliente) => {
@@ -941,7 +1001,7 @@ const handleSubmit = async (action: "salvar" | "contrato" | "servico") => {
                     aria-label="Pesquisar clientes"
                     placeholder="Nome, telefone, CPF/CNPJ, e-mail, endereço ou contrato"
                     value={searchTerm}
-                    onChange={(e) => setSearchTerm(e.target.value)}
+                    onChange={(e) => { setCurrentPage(1); setSearchTerm(e.target.value) }}
                     className="px-10"
                   />
                   {searchTerm && (
@@ -949,7 +1009,7 @@ const handleSubmit = async (action: "salvar" | "contrato" | "servico") => {
                       type="button"
                       aria-label="Limpar busca"
                       title="Limpar busca"
-                      onClick={() => setSearchTerm("")}
+                      onClick={() => { setCurrentPage(1); setSearchTerm("") }}
                       className="absolute right-3 top-1/2 -translate-y-1/2 text-muted-foreground transition-colors hover:text-foreground"
                     >
                       <X className="h-4 w-4" />
@@ -971,7 +1031,7 @@ const handleSubmit = async (action: "salvar" | "contrato" | "servico") => {
                   </SelectContent>
                 </Select>
 
-                <Select value={statusFilter} onValueChange={(v) => setStatusFilter(v as StatusCliente | "todos")}>
+                <Select value={statusFilter} onValueChange={(v) => { setCurrentPage(1); setStatusFilter(v as StatusCliente | "todos") }}>
                   <SelectTrigger>
                     <SelectValue placeholder="Filtrar por status" />
                   </SelectTrigger>
@@ -988,11 +1048,13 @@ const handleSubmit = async (action: "salvar" | "contrato" | "servico") => {
                 <div className="text-sm text-muted-foreground" aria-live="polite">
                   {buscaEmAndamento
                     ? "Buscando clientes..."
+                    : apiMode && !countKnown && !activeSearchTerm
+                      ? countUnavailable ? "Clientes carregados · total indisponível" : `Clientes carregados · contando total...${isRefreshingFirstPage ? " · atualizando lista" : ""}`
                     : activeSearchTerm
                       ? `${resultCount} cliente${resultCount === 1 ? "" : "s"} encontrado${resultCount === 1 ? "" : "s"} para “${activeSearchTerm}”`
-                      : `${resultCount} cliente${resultCount === 1 ? "" : "s"} cadastrado${resultCount === 1 ? "" : "s"}`}
+                      : `${resultCount} cliente${resultCount === 1 ? "" : "s"} cadastrado${resultCount === 1 ? "" : "s"}${isRefreshingFirstPage ? " · atualizando lista" : ""}`}
                 </div>
-                <Button type="button" variant="outline" className="gap-2" onClick={exportarClientesCsv} disabled={buscaEmAndamento}>
+                <Button type="button" variant="outline" className="gap-2" onClick={() => void exportarClientesCsv()} disabled={buscaEmAndamento || isExportingCsv}>
                   <Download className="h-4 w-4" />
                   Exportar CSV
                 </Button>

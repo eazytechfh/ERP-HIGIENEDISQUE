@@ -57,7 +57,8 @@ import { buildPrintDocument, hasSavedCertificateHtml, isOutdatedOSTemplateError,
 import type { ConsumoItem, ItemEstoque } from "@/components/os-generation/consumo-estoque-card"
 import { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import { useRouter, useSearchParams } from "next/navigation"
-import { CLIENTE_COLUMNS_SELETOR, getClienteSupabase, listClientesSupabase, type ClienteInput } from "@/lib/supabase/clientes-repo"
+import { buscarClientesDocumentoSupabase, CLIENTE_COLUMNS_SELETOR, countClientesSupabase, getClienteSupabase, listClientesPaginaSupabase, listClientesSupabase, type ClienteInput } from "@/lib/supabase/clientes-repo"
+import { readClientesFirstPageCache, writeClientesFirstPageCache } from "@/lib/clientes-list-cache"
 import { buildLocaisPorCliente, mapClienteToServicoView } from "@/lib/supabase/clientes-view"
 import { setFlowServicos, toIsoDate, type FlowServico } from "@/lib/flow-store"
 import { formatDateOnlyBR, parseDateOnlyLocal } from "@/lib/date-only"
@@ -1242,6 +1243,8 @@ function ServicosAgendadosContent({
   const [filtroDataInicio, setFiltroDataInicio] = useState("")
   const [filtroDataFim, setFiltroDataFim] = useState("")
   const [filtroTexto, setFiltroTexto] = useState("")
+  const [filtroCampo, setFiltroCampo] = useState<"todos" | "cliente" | "os_number" | "servico" | "tecnico" | "local">("todos")
+  const [ordenacao, setOrdenacao] = useState<"created_desc" | "updated_desc" | "created_asc" | "updated_asc" | "data_desc" | "data_asc">("created_desc")
   const [pagina, setPagina] = useState(1)
   const [total, setTotal] = useState(0)
   const [idsPagina, setIdsPagina] = useState<string[]>([])
@@ -1253,7 +1256,7 @@ function ServicosAgendadosContent({
     let ativo = true
     setCarregando(true)
     const timer = setTimeout(() => {
-      listServicosPaginadosSupabase({ search: filtroTexto, status: filtroStatus, assinatura: filtroAssinatura, inicio: filtroDataInicio, fim: filtroDataFim, page: pagina, pageSize: tamanhoPagina })
+      listServicosPaginadosSupabase({ search: filtroTexto, searchField: filtroCampo, sort: ordenacao, status: filtroStatus, assinatura: filtroAssinatura, inicio: filtroDataInicio, fim: filtroDataFim, page: pagina, pageSize: tamanhoPagina })
         .then(({ items, count }) => {
           if (!ativo) return
           onCarregarServicos(items)
@@ -1265,7 +1268,7 @@ function ServicosAgendadosContent({
         .finally(() => { if (ativo) setCarregando(false) })
     }, 300)
     return () => { ativo = false; clearTimeout(timer) }
-  }, [filtroTexto, filtroStatus, filtroAssinatura, filtroDataInicio, filtroDataFim, pagina, onCarregarServicos])
+  }, [filtroTexto, filtroCampo, ordenacao, filtroStatus, filtroAssinatura, filtroDataInicio, filtroDataFim, pagina, onCarregarServicos])
 
   const osAssinada = useCallback((servico: ServicoAgendado) =>
     typeof servico.osFoiAssinada === "boolean" ? servico.osFoiAssinada : servico.osStatus === "assinada_digitalizada",
@@ -1357,6 +1360,34 @@ function ServicosAgendadosContent({
                   className="pl-9"
                 />
               </div>
+            </div>
+            <div className="w-full md:w-[160px]">
+              <Label className="text-xs text-muted-foreground">Pesquisar por</Label>
+              <Select value={filtroCampo} onValueChange={(value) => { setPagina(1); setFiltroCampo(value as typeof filtroCampo) }}>
+                <SelectTrigger><SelectValue /></SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="todos">Todos</SelectItem>
+                  <SelectItem value="cliente">Cliente</SelectItem>
+                  <SelectItem value="os_number">Número da OS</SelectItem>
+                  <SelectItem value="servico">Serviço</SelectItem>
+                  <SelectItem value="tecnico">Técnico</SelectItem>
+                  <SelectItem value="local">Local</SelectItem>
+                </SelectContent>
+              </Select>
+            </div>
+            <div className="w-full md:w-[210px]">
+              <Label className="text-xs text-muted-foreground">Ordenar por</Label>
+              <Select value={ordenacao} onValueChange={(value) => { setPagina(1); setOrdenacao(value as typeof ordenacao) }}>
+                <SelectTrigger><SelectValue /></SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="created_desc">Adicionados recentemente</SelectItem>
+                  <SelectItem value="updated_desc">Atualizados recentemente</SelectItem>
+                  <SelectItem value="created_asc">Adicionados há mais tempo</SelectItem>
+                  <SelectItem value="updated_asc">Atualizados há mais tempo</SelectItem>
+                  <SelectItem value="data_desc">Data do serviço: mais recente</SelectItem>
+                  <SelectItem value="data_asc">Data do serviço: mais antiga</SelectItem>
+                </SelectContent>
+              </Select>
             </div>
             <div className="w-full md:w-[180px]">
               <Label className="text-xs text-muted-foreground">Status</Label>
@@ -1552,13 +1583,16 @@ export default function ServicosPage() {
   const [activeTab, setActiveTab] = useState(() => searchParams.get("tab") === "garantias" ? "garantias" : "nova-solicitacao")
   const [currentStep, setCurrentStep] = useState<1 | 2 | 3>(1)
   const [searchTerm, setSearchTerm] = useState("")
+  const [clienteSearchField, setClienteSearchField] = useState<"todos" | "nome" | "telefone" | "email" | "cpf_cnpj" | "endereco" | "contrato">("todos")
+  const [clienteSort, setClienteSort] = useState<"nome_asc" | "created_desc" | "updated_desc" | "created_asc" | "updated_asc">("created_desc")
   const [clientesSupabase, setClientesSupabase] = useState<ClienteInput[]>([])
   const [clientesTotalCount, setClientesTotalCount] = useState(0)
+  const [clientesCountKnown, setClientesCountKnown] = useState(false)
+  const [clientesCountUnavailable, setClientesCountUnavailable] = useState(false)
+  const [clientesHasMore, setClientesHasMore] = useState(false)
   const [clientesPage, setClientesPage] = useState(1)
   const [isLoadingClientes, setIsLoadingClientes] = useState(false)
   const CLIENT_PAGE_SIZE = 20
-  const searchTermRef = useRef(searchTerm)
-  useEffect(() => { searchTermRef.current = searchTerm }, [searchTerm])
   const clientesRequestIdRef = useRef(0)
   const [contratosSupabase, setContratosSupabase] = useState<Contrato[]>([])
   const [equipesData, setEquipesData] = useState<Equipe[]>([])
@@ -1583,48 +1617,93 @@ export default function ServicosPage() {
 
   const [clientesBuscaErro, setClientesBuscaErro] = useState<string | null>(null)
 
-  const loadClientesPaginados = useCallback(async (page: number, search: string) => {
+  const loadClientesPaginados = useCallback(async (page: number, search: string, searchField: typeof clienteSearchField, sort: typeof clienteSort) => {
     const requestId = ++clientesRequestIdRef.current
-    setIsLoadingClientes(true)
+    const isCachedFirstPage = page === 1 && !search.trim() && searchField === "todos" && sort === "created_desc" && Boolean(profile?.userId)
+    const cached = isCachedFirstPage ? readClientesFirstPageCache(profile!.userId, "created_desc") : null
+    if (cached) {
+      setClientesSupabase(cached.rows)
+      if (typeof cached.count === "number") {
+        setClientesTotalCount(cached.count)
+        setClientesCountKnown(true)
+      }
+    }
+    if (page === 1 && !search.trim() && typeof cached?.count !== "number") {
+      setClientesTotalCount(0)
+      setClientesCountKnown(false)
+    }
+    setIsLoadingClientes(!cached)
+    setClientesCountUnavailable(false)
     setClientesBuscaErro(null)
     try {
-      const result = await listClientesSupabase({ page, pageSize: CLIENT_PAGE_SIZE, search: search || undefined, columns: CLIENTE_COLUMNS_SELETOR })
+      if (search.trim() && searchField === "cpf_cnpj") {
+        const result = await buscarClientesDocumentoSupabase({ page, pageSize: CLIENT_PAGE_SIZE, search, sort, columns: CLIENTE_COLUMNS_SELETOR })
+        if (requestId !== clientesRequestIdRef.current) return
+        setClientesSupabase(result.data)
+        setClientesHasMore(result.hasMore)
+        setClientesCountKnown(false)
+        return
+      }
+      if (!search.trim()) {
+        const rows = await listClientesPaginaSupabase(page, "todos", sort, CLIENTE_COLUMNS_SELETOR)
+        if (requestId !== clientesRequestIdRef.current) return
+        setClientesSupabase(rows)
+        setIsLoadingClientes(false)
+        if (isCachedFirstPage) writeClientesFirstPageCache(profile!.userId, { rows, count: cached?.count ?? null, savedAt: Date.now() }, "created_desc")
+        if (page === 1) {
+          try {
+            const count = await countClientesSupabase()
+            if (requestId !== clientesRequestIdRef.current) return
+            setClientesTotalCount(count)
+            setClientesCountKnown(true)
+            if (isCachedFirstPage) writeClientesFirstPageCache(profile!.userId, { rows, count, savedAt: Date.now() }, "created_desc")
+          } catch (countError) {
+            console.error("Falha ao atualizar contagem de clientes", countError)
+            if (requestId === clientesRequestIdRef.current) setClientesCountUnavailable(true)
+          }
+        }
+        return
+      }
+      const result = await listClientesSupabase({ page, pageSize: CLIENT_PAGE_SIZE, search: search || undefined, searchField, sort, columns: CLIENTE_COLUMNS_SELETOR })
       if (requestId !== clientesRequestIdRef.current) return
       setClientesSupabase(result.data)
       setClientesTotalCount(result.count)
+      setClientesCountKnown(true)
+      setClientesHasMore(false)
     } catch (err: any) {
       if (requestId !== clientesRequestIdRef.current) return
       console.error("Falha ao carregar clientes paginados", err)
       const msg = err?.message || ""
       if (msg.includes("timeout") || msg.includes("canceling")) {
-        setClientesBuscaErro("Busca demorou demais. Digite mais letras para refinar ou aguarde.")
+        setClientesBuscaErro(searchField === "cpf_cnpj"
+          ? "Busca demorou demais. Tente informar mais dígitos ou pesquise novamente."
+          : "Busca demorou demais. Refine o termo ou pesquise novamente.")
       } else {
         setClientesBuscaErro("Erro ao buscar clientes. Tente novamente.")
       }
-      setClientesSupabase([])
-      setClientesTotalCount(0)
+      if (!cached) {
+        setClientesSupabase([])
+        setClientesTotalCount(0)
+        setClientesCountKnown(false)
+        setClientesHasMore(false)
+      }
     } finally {
       if (requestId === clientesRequestIdRef.current) setIsLoadingClientes(false)
     }
-  }, [])
+  }, [profile?.userId])
 
   // Busca com debounce — limpa a lista imediatamente ao digitar para não mostrar resultados antigos
   useEffect(() => {
+    if (!profile?.userId) return
     if (searchTerm) {
       setIsLoadingClientes(true)
       setClientesBuscaErro(null)
     }
     const timer = setTimeout(() => {
-      setClientesPage(1)
-      loadClientesPaginados(1, searchTerm)
+      loadClientesPaginados(clientesPage, searchTerm, clienteSearchField, clienteSort)
     }, searchTerm ? 600 : 0)
     return () => clearTimeout(timer)
-  }, [searchTerm])
-
-  // Mudança de página
-  useEffect(() => {
-    loadClientesPaginados(clientesPage, searchTermRef.current)
-  }, [clientesPage])
+  }, [searchTerm, clienteSearchField, clienteSort, clientesPage, loadClientesPaginados])
 
   const carregarRascunhos = useCallback(async (mostrarErro = false) => {
     setIsLoadingDrafts(true)
@@ -1794,16 +1873,22 @@ export default function ServicosPage() {
 
   useEffect(() => {
     if (!clienteIdParam) return
-    const found = clientesData.find((c) => c.id === clienteIdParam) || null
-    setClienteSelecionado(found)
-    setLocaisCliente(found ? (locaisPorClienteData[found.id] || []) : [])
-    setServiceRequest((prev) => ({
-      ...prev,
-      clientId: found?.id || "",
-      locationId: "",
-      billing: { ...prev.billing, contractId: "", contractItemId: "" },
-    }))
-  }, [clienteIdParam, clientesData, locaisPorClienteData])
+    let active = true
+    getClienteSupabase(clienteIdParam)
+      .then((cliente) => {
+        if (!active) return
+        setClienteSelecionado(mapClienteToServicoView(cliente))
+        setLocaisCliente(buildLocaisPorCliente([cliente])[clienteIdParam] || [])
+        setServiceRequest((prev) => ({
+          ...prev,
+          clientId: clienteIdParam,
+          locationId: "",
+          billing: { ...prev.billing, contractId: "", contractItemId: "" },
+        }))
+      })
+      .catch((error) => console.error("Falha ao carregar cliente pelo link", error))
+    return () => { active = false }
+  }, [clienteIdParam])
 
   // Estados de validação
   const [errors, setErrors] = useState<Record<string, string>>({})
@@ -2053,6 +2138,7 @@ export default function ServicosPage() {
 
   const filteredClientes = clientesData // já paginado/filtrado pelo servidor
   const clientesTotalPages = Math.ceil(clientesTotalCount / CLIENT_PAGE_SIZE)
+  const documentoSearchSemContagem = clienteSearchField === "cpf_cnpj" && Boolean(searchTerm.trim())
 
   // Handlers
   const handleClienteSelect = async (cliente: Cliente) => {
@@ -3475,12 +3561,42 @@ const handleConfirmarAgendamentoFinal = async () => {
               </CardHeader>
               <CardContent>
                 <div className="space-y-4">
+                  <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                    <div>
+                    <Label className="text-xs text-muted-foreground">Pesquisar cliente por</Label>
+                    <Select value={clienteSearchField} onValueChange={(value) => { setClientesPage(1); setClienteSearchField(value as typeof clienteSearchField) }}>
+                      <SelectTrigger><SelectValue /></SelectTrigger>
+                      <SelectContent>
+                        <SelectItem value="todos">Todos</SelectItem>
+                        <SelectItem value="nome">Nome</SelectItem>
+                        <SelectItem value="telefone">Telefone</SelectItem>
+                        <SelectItem value="email">E-mail</SelectItem>
+                        <SelectItem value="cpf_cnpj">CPF ou CNPJ</SelectItem>
+                        <SelectItem value="endereco">Endereço</SelectItem>
+                        <SelectItem value="contrato">Número do contrato</SelectItem>
+                      </SelectContent>
+                    </Select>
+                    </div>
+                    <div>
+                      <Label className="text-xs text-muted-foreground">Ordenar por</Label>
+                      <Select value={clienteSort} onValueChange={(value) => { setClientesPage(1); setClienteSort(value as typeof clienteSort) }}>
+                        <SelectTrigger><SelectValue /></SelectTrigger>
+                        <SelectContent>
+                          <SelectItem value="created_desc">Adicionados recentemente</SelectItem>
+                          <SelectItem value="updated_desc">Atualizados recentemente</SelectItem>
+                          <SelectItem value="created_asc">Adicionados há mais tempo</SelectItem>
+                          <SelectItem value="updated_asc">Atualizados há mais tempo</SelectItem>
+                          <SelectItem value="nome_asc">Nome: A a Z</SelectItem>
+                        </SelectContent>
+                      </Select>
+                    </div>
+                  </div>
                   <div className="relative">
                     <Search className="absolute left-3 top-1/2 transform -translate-y-1/2 h-4 w-4 text-muted-foreground" />
                     <Input
-                      placeholder="Nome, telefone, endereço, CPF ou CNPJ..."
+                      placeholder="Digite o termo para buscar o cliente..."
                       value={searchTerm}
-                      onChange={(e) => setSearchTerm(e.target.value)}
+                      onChange={(e) => { setClientesPage(1); setSearchTerm(e.target.value) }}
                       className="pl-10"
                     />
                   </div>
@@ -3517,7 +3633,10 @@ const handleConfirmarAgendamentoFinal = async () => {
                     )}
                   </div>
 
-                  {clientesTotalPages > 1 && (
+                  {!clientesCountKnown && !isLoadingClientes && !searchTerm ? (
+                    <p className="text-xs text-muted-foreground">{clientesCountUnavailable ? "Total de clientes indisponível" : "Contando clientes..."}</p>
+                  ) : null}
+                  {(documentoSearchSemContagem ? clientesPage > 1 || clientesHasMore : clientesCountKnown && clientesTotalPages > 1) && (
                     <div className="flex items-center justify-between pt-2 border-t mt-2">
                       <Button variant="ghost" size="sm" className="gap-1 px-2"
                         onClick={() => setClientesPage((p) => Math.max(1, p - 1))}
@@ -3525,11 +3644,11 @@ const handleConfirmarAgendamentoFinal = async () => {
                         ← Ant.
                       </Button>
                       <span className="text-xs text-muted-foreground">
-                        {clientesPage}/{clientesTotalPages} ({clientesTotalCount.toLocaleString("pt-BR")} clientes)
+                        {documentoSearchSemContagem ? `Página ${clientesPage}` : `${clientesPage}/${clientesTotalPages} (${clientesTotalCount.toLocaleString("pt-BR")} clientes)`}
                       </span>
                       <Button variant="ghost" size="sm" className="gap-1 px-2"
-                        onClick={() => setClientesPage((p) => Math.min(clientesTotalPages, p + 1))}
-                        disabled={clientesPage >= clientesTotalPages || isLoadingClientes}>
+                        onClick={() => setClientesPage((p) => documentoSearchSemContagem ? p + 1 : Math.min(clientesTotalPages, p + 1))}
+                        disabled={(documentoSearchSemContagem ? !clientesHasMore : clientesPage >= clientesTotalPages) || isLoadingClientes}>
                         Próx. →
                       </Button>
                     </div>

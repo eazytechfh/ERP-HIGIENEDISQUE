@@ -3,6 +3,7 @@
 import Link from "next/link"
 import { usePathname, useRouter } from "next/navigation"
 import { useAccess } from "@/components/access-provider"
+import { clearClientesFirstPageCache } from "@/lib/clientes-list-cache"
 import { cn } from "@/lib/utils"
 import { Button } from "@/components/ui/button"
 import { LogOut, Menu } from "lucide-react"
@@ -31,6 +32,7 @@ export function ErpHeader() {
   const allowedNavigation = navigation.filter((item) => can(item.permission))
 
   const handleLogout = async () => {
+    clearClientesFirstPageCache()
     if (isApiMode()) {
       try {
         const supabase = getSupabaseBrowserClient()

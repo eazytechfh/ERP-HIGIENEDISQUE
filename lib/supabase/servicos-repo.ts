@@ -8,6 +8,8 @@ import { buildServicosListQuery, type ServicosListFilters } from "@/lib/servicos
 
 export type ServicoSupabaseItem = {
   id: string
+  createdAt: string
+  updatedAt: string
   osNumber: string
   clienteId: string
   cliente: string
@@ -77,6 +79,8 @@ export type ServicoSupabaseInput = {
 function mapDbToServico(row: any): ServicoSupabaseItem {
   return {
     id: String(row.id),
+    createdAt: row.created_at || "",
+    updatedAt: row.updated_at || "",
     osNumber: row.os_number || "",
     clienteId: row.cliente_id ? String(row.cliente_id) : "",
     cliente: row.cliente || "",
@@ -155,9 +159,9 @@ function sanitizeFileName(value: string): string {
 
 // Colunas leves: exclui os_documento_html (pode ter vários KB por registro).
 // Usar APENAS onde o documento HTML da OS não é necessário (ex: dashboard, agendados).
-// Páginas que precisam imprimir/visualizar OS devem usar listServicosSupabase().
+// Páginas que precisam imprimir/visualizar OS podem carregar o HTML sob demanda.
 const SERVICO_COLUMNS_SEM_HTML = [
-  "id", "os_number", "cliente_id", "cliente", "servico", "tipo", "local", "data", "horario",
+  "id", "created_at", "updated_at", "os_number", "cliente_id", "cliente", "servico", "tipo", "local", "data", "horario",
   "tecnico", "status", "os_status", "os_assinada", "baixa_observacao", "os_fingerprint",
   "responsavel_baixa", "os_assinada_nome", "os_assinada_mime_type", "os_assinada_storage_bucket",
   "os_assinada_storage_path", "os_assinada_tamanho", "cobranca_modo", "contrato_id",
@@ -197,6 +201,40 @@ export async function listServicosSupabase(): Promise<ServicoSupabaseItem[]> {
 
   if (error) throw new Error((error as any).message || (error as any).code || JSON.stringify(error))
   return (data || []).map(mapDbToServico)
+}
+
+// O historico precisa incluir todas as OS, inclusive as anteriores ao limite da lista de servicos.
+// O HTML e carregado apenas quando o usuario abre uma OS.
+export async function listServicosHistoricoSupabase(): Promise<ServicoSupabaseItem[]> {
+  const supabase = getSupabaseBrowserClient()
+  const pageSize = 500
+  const items: ServicoSupabaseItem[] = []
+
+  for (let start = 0; ; start += pageSize) {
+    const { data, error } = await supabase
+      .from("servicos")
+      .select(SERVICO_COLUMNS_SEM_HTML)
+      .is("deleted_at", null)
+      .order("data", { ascending: false })
+      .order("id", { ascending: false })
+      .range(start, start + pageSize - 1)
+
+    if (error) throw new Error(error.message || "Nao foi possivel carregar o historico de servicos.")
+    items.push(...(data || []).map(mapDbToServico))
+    if (!data || data.length < pageSize) return items
+  }
+}
+
+export async function getServicoDocumentoHtmlSupabase(id: string): Promise<string> {
+  const { data, error } = await getSupabaseBrowserClient()
+    .from("servicos")
+    .select("os_documento_html")
+    .eq("id", id)
+    .is("deleted_at", null)
+    .single()
+
+  if (error) throw new Error(error.message || "Nao foi possivel carregar o documento da OS.")
+  return data?.os_documento_html || ""
 }
 
 export async function upsertServicoSupabase(input: ServicoSupabaseInput): Promise<ServicoSupabaseItem> {

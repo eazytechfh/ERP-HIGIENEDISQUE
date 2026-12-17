@@ -131,6 +131,8 @@ test("salva contrato, cliente e itens em uma transação com controle de concorr
 
 test("busca contratos dos clientes exibidos sem depender do limite global", () => {
   const source = readSource("app", "dashboard", "clientes", "page.tsx")
+  const repository = readSource("lib", "supabase", "contratos-repo.ts")
 
-  assert.match(source, /listContratosSupabase\(\{ clienteIds:/)
+  assert.match(source, /listContratosResumoClientesSupabase\(clienteIdsConsultaContratosKey\.split/)
+  assert.match(repository, /\.in\("cliente_id", clienteIds\)/)
 })
